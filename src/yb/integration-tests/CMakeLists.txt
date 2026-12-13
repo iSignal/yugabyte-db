@@ -100,6 +100,7 @@ set(INTEGRATION_TESTS_SRCS
   redis_table_test_base.cc
   test_workload.cc
   ts_itest-base.cc
+  tserver_sim.cc
   yb_mini_cluster_test_base.cc
   yb_table_test_base.cc
   xcluster/xcluster_test_base.cc
@@ -183,6 +184,7 @@ ADD_YB_TEST(tablet-split-itest)
 ADD_YB_TEST(cdcsdk_gflag-test)
 ADD_YB_TEST(stateful_services/stateful_service-itest)
 ADD_YB_TEST(master_heartbeat-itest)
+ADD_YB_TEST(tserver_sim-itest)
 ADD_YB_TEST(tier_migration-itest)
 
 # Tests which fail on purpose for checking Jenkins test failures reporting, disabled
