@@ -24,6 +24,9 @@
 #include <unordered_map>
 #include <utility>
 
+#include "yb/common/hybrid_time.h"
+#include "yb/common/pgsql_protocol.messages.h"
+#include "yb/common/read_hybrid_time.h"
 #include "yb/common/version_info.h"
 #include "yb/common/wire_protocol.h"
 
@@ -62,6 +65,7 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
+#include "yb/util/random_util.h"
 #include "yb/util/status_format.h"
 #include "yb/util/thread.h"
 #include "yb/util/tostring.h"
@@ -239,6 +243,12 @@ class SimCluster::Impl {
   // Returns the tserver the RPC was sent to, or nullptr after responding with an error.
   SimTServer* Lookup(rpc::RpcContext* context);
   void CountUnsupported(const char* method);
+  // Answers a BackfillIndex RPC as done after SimOptions::backfill_delay_{min,max}, from the timer
+  // thread, so that a long backfill does not hold a service thread.
+  void RespondToBackfillLater(
+      const tserver::BackfillIndexRequestPB& req, rpc::RpcContext context,
+      tserver::BackfillIndexResponsePB* resp);
+  void CountRead() { ++read_rpcs_; }
 
   void CreateTablet(
       SimTServer* ts, const tserver::CreateTabletRequestPB& req,
@@ -327,6 +337,13 @@ class SimCluster::Impl {
   std::atomic<int64_t> leader_changes_{0};
   std::atomic<int64_t> leader_stepdowns_{0};
   std::atomic<int64_t> unsupported_rpcs_{0};
+  std::atomic<int64_t> backfill_rpcs_{0};
+  std::atomic<int64_t> backfill_tablets_done_{0};
+  std::mutex backfill_mutex_;
+  // Key: tablet id / read_at_hybrid_time of a backfill in progress.
+  std::unordered_map<std::string, CoarseTimePoint> backfill_start_;
+  std::unordered_map<std::string, int64_t> backfill_chunks_;
+  std::atomic<int64_t> read_rpcs_{0};
 };
 
 namespace {
@@ -388,14 +405,32 @@ class SimAdminService : public tserver::TabletServerAdminServiceIf {
       PrepareDeleteTransactionTablet,
       tserver::PrepareDeleteTransactionTabletRequestPB,
       tserver::PrepareDeleteTransactionTabletResponsePB)
-  SIM_UNSUPPORTED(GetSafeTime, tserver::GetSafeTimeRequestPB, tserver::GetSafeTimeResponsePB)
-  SIM_UNSUPPORTED(BackfillIndex, tserver::BackfillIndexRequestPB, tserver::BackfillIndexResponsePB)
-  SIM_UNSUPPORTED(BackfillDone, tablet::ChangeMetadataRequestPB, tserver::ChangeMetadataResponsePB)
+  // Index backfill on a tablet that holds no rows: the safe time is the current time, and the
+  // backfill finishes after a delay, so the master runs its backfill stages and RPC fan-out.
+  void GetSafeTime(
+      const tserver::GetSafeTimeRequestPB* req, tserver::GetSafeTimeResponsePB* resp,
+      rpc::RpcContext context) override {
+    if (impl_->Lookup(&context)) {
+      resp->set_safe_time(HybridTime::FromMicros(GetCurrentTimeMicros()).ToUint64());
+      context.RespondSuccess();
+    }
+  }
+
+  void BackfillIndex(
+      const tserver::BackfillIndexRequestPB* req, tserver::BackfillIndexResponsePB* resp,
+      rpc::RpcContext context) override {
+    if (impl_->Lookup(&context)) {
+      impl_->RespondToBackfillLater(*req, std::move(context), resp);
+    }
+  }
+
+  // Index metadata changes after a backfill; the simulated tablets keep no per-index state.
+  SIM_RESPOND_OK(BackfillDone, tablet::ChangeMetadataRequestPB, tserver::ChangeMetadataResponsePB)
   SIM_UNSUPPORTED(
       TableBackfillChunk,
       tserver::TableBackfillChunkRequestPB,
       tserver::TableBackfillChunkResponsePB)
-  SIM_UNSUPPORTED(
+  SIM_RESPOND_OK(
       MarkNonConcurrentIndexDone,
       tablet::ChangeMetadataRequestPB,
       tserver::ChangeMetadataResponsePB)
@@ -491,7 +526,25 @@ class SimTabletServerService : public tserver::TabletServerServiceIf {
   SIM_UNSUPPORTED(Write, tserver::LWWriteRequestPB, tserver::LWWriteResponsePB)
   SIM_UNSUPPORTED(
       WaitForAsyncWrite, tserver::WaitForAsyncWriteRequestPB, tserver::WaitForAsyncWriteResponsePB)
-  SIM_UNSUPPORTED(Read, tserver::LWReadRequestPB, tserver::LWReadResponsePB)
+  // The simulated tablets hold no rows. PG reads them when it builds an index inside CREATE TABLE
+  // (UNIQUE constraint); a response without a rows sidecar is an empty result.
+  void Read(
+      const tserver::LWReadRequestPB* req, tserver::LWReadResponsePB* resp,
+      rpc::RpcContext context) override {
+    if (!impl_->Lookup(&context)) {
+      return;
+    }
+    impl_->CountRead();
+    for (size_t i = 0; i != req->pgsql_batch().size(); ++i) {
+      resp->add_pgsql_batch()->set_status(PgsqlResponsePB::PGSQL_STATUS_OK);
+    }
+    const auto now = HybridTime::FromMicros(GetCurrentTimeMicros());
+    if (!req->has_read_time()) {
+      ReadHybridTime::SingleTime(now).ToPB(resp->mutable_used_read_time());
+    }
+    resp->set_propagated_hybrid_time(now.ToUint64());
+    context.RespondSuccess();
+  }
   SIM_UNSUPPORTED(
       VerifyTableRowRange,
       tserver::VerifyTableRowRangeRequestPB,
@@ -588,7 +641,9 @@ class SimTabletServerService : public tserver::TabletServerServiceIf {
       tserver::ClearYCQLMetaDataCacheOnServerResponsePB)
   SIM_UNSUPPORTED(
       ClearUniverseUuid, tserver::ClearUniverseUuidRequestPB, tserver::ClearUniverseUuidResponsePB)
-  SIM_UNSUPPORTED(
+  // Online CREATE INDEX waits for sessions holding conflicting locks on every tserver. The
+  // simulated tservers host no sessions, so there is nothing to wait for.
+  SIM_RESPOND_OK(
       WaitForLockersMultiple,
       tserver::WaitForLockersMultipleRequestPB,
       tserver::WaitForLockersMultipleResponsePB)
@@ -759,6 +814,41 @@ bool SimCluster::Impl::WaitForStop(MonoDelta delay) {
   std::unique_lock lock(stop_mutex_);
   return stop_cond_.wait_for(
       lock, delay.ToSteadyDuration(), [this] { return stop_.load(); });
+}
+
+void SimCluster::Impl::RespondToBackfillLater(
+    const tserver::BackfillIndexRequestPB& req, rpc::RpcContext context,
+    tserver::BackfillIndexResponsePB* resp) {
+  ++backfill_rpcs_;
+  // read_at_hybrid_time is fixed for one backfill of a tablet, across its chunks.
+  auto key = Format("$0/$1", req.tablet_id(), req.read_at_hybrid_time());
+  {
+    std::lock_guard lock(backfill_mutex_);
+    backfill_start_.try_emplace(key, CoarseMonoClock::now());
+  }
+  const auto min_ms = options_.backfill_delay_min.ToMilliseconds();
+  const auto max_ms = std::max(options_.backfill_delay_max.ToMilliseconds(), min_ms);
+  auto shared_context = std::make_shared<rpc::RpcContext>(std::move(context));
+  RunAfter(MonoDelta::FromMilliseconds(RandomUniformInt(min_ms, max_ms)),
+           [this, shared_context, resp, key = std::move(key)] {
+    std::string backfilled_until;
+    {
+      std::lock_guard lock(backfill_mutex_);
+      auto it = backfill_start_.find(key);
+      if (it != backfill_start_.end() &&
+          CoarseMonoClock::now() - it->second < options_.backfill_total.ToSteadyDuration()) {
+        // Any non-empty key makes the master send the next chunk from it.
+        backfilled_until = Format("sim-chunk-$0", ++backfill_chunks_[key]);
+      } else {
+        backfill_start_.erase(key);
+        backfill_chunks_.erase(key);
+        ++backfill_tablets_done_;
+      }
+    }
+    // An empty backfilled_until marks the tablet as done (BackfillTablet::UpdateBackfilledUntil).
+    resp->set_backfilled_until(backfilled_until);
+    shared_context->RespondSuccess();
+  });
 }
 
 void SimCluster::Impl::RunAfter(MonoDelta delay, std::function<void()> f) {
@@ -1482,6 +1572,9 @@ SimStats SimCluster::Impl::Stats() const {
     .leader_changes = leader_changes_,
     .leader_stepdowns = leader_stepdowns_,
     .unsupported_rpcs = unsupported_rpcs_,
+    .backfill_rpcs = backfill_rpcs_,
+    .backfill_tablets_done = backfill_tablets_done_,
+    .read_rpcs = read_rpcs_,
   };
 }
 
@@ -1506,7 +1599,8 @@ std::string SimStats::ToString() const {
   return YB_STRUCT_TO_STRING(
       heartbeats, heartbeat_failures, heartbeat_timeouts, full_reports_started,
       full_reports_completed, lease_refreshes, lease_refresh_failures, lease_losses,
-      leader_changes, leader_stepdowns, unsupported_rpcs);
+      leader_changes, leader_stepdowns, unsupported_rpcs, backfill_rpcs, backfill_tablets_done,
+      read_rpcs);
 }
 
 SimCluster::SimCluster(SimOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}

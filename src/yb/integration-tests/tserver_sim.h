@@ -53,6 +53,12 @@ struct SimOptions {
   MonoDelta lease_rpc_timeout = MonoDelta::FromSeconds(15);
   // Time a new replica spends in remote bootstrap before it becomes a RUNNING voter.
   MonoDelta rbs_delay = MonoDelta::FromMilliseconds(500);
+  // Index backfill holds no rows. Each BackfillIndex RPC (one chunk) answers after a random delay
+  // in [backfill_delay_min, backfill_delay_max]. It returns a resume key, so that the master sends
+  // the next chunk, until backfill_total has passed since the tablet's first chunk; then "done".
+  MonoDelta backfill_delay_min = MonoDelta::FromSeconds(10);
+  MonoDelta backfill_delay_max = MonoDelta::FromSeconds(20);
+  MonoDelta backfill_total = MonoDelta::FromSeconds(0);
   size_t num_service_threads = 16;
 };
 
@@ -80,6 +86,9 @@ struct SimStats {
   int64_t leader_changes = 0;
   int64_t leader_stepdowns = 0;
   int64_t unsupported_rpcs = 0;
+  int64_t backfill_rpcs = 0;
+  int64_t backfill_tablets_done = 0;
+  int64_t read_rpcs = 0;
 
   std::string ToString() const;
 };
