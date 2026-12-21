@@ -100,6 +100,7 @@
 #include "yb/tserver/tserver_service.proxy.h"
 #include "yb/tserver/tserver_service.service.h"
 
+#include "yb/util/random_util.h"
 #include "yb/util/curl_util.h"
 #include "yb/util/env.h"
 #include "yb/util/env_util.h"
@@ -177,6 +178,14 @@ DEFINE_NON_RUNTIME_string(data_dir, "",
     "only into the data_dir it was taken from.");
 DEFINE_NON_RUNTIME_string(csv_path, "",
     "Append long-format samples to this CSV file; empty = summary on stdout only.");
+DEFINE_NON_RUNTIME_bool(heartbeat_asap_on_change, true,
+    "Heartbeat at once after a tablet change, as the real tserver does (TriggerASAP); false = "
+    "report on the next periodic heartbeat.");
+DEFINE_NON_RUNTIME_int32(simulated_master_ack_delay_ms, 0,
+    "Simulated masters acknowledge an UpdateConsensus that carries ops after this many ms "
+    "(+-25%), standing in for a real follower's log write and the network round trip.");
+DEFINE_NON_RUNTIME_string(heartbeat_latency_log, "",
+    "Append one 'epoch_ms,latency_us,ok' line per TSHeartbeat to this file; empty = off.");
 DEFINE_NON_RUNTIME_string(tserver_report_path, "",
     "When the run ends, write the replica and leader count of each tserver to this CSV file.");
 DEFINE_NON_RUNTIME_int32(master_rpc_port, 21100, "RPC port for the spawned master.");
@@ -380,7 +389,7 @@ class HollowTServer {
     std::lock_guard l(mutex_);
     dirty_.insert(tablet_id);
     in_flight_.erase(tablet_id);
-    heartbeat_asap.store(true);
+    heartbeat_asap.store(FLAGS_heartbeat_asap_on_change);
   }
 
   // The master re-sends AlterSchema while any replica reports an older version than the
@@ -420,7 +429,7 @@ class HollowTServer {
     std::lock_guard l(mutex_);
     dirty_.erase(tablet_id);
     removed_.insert(tablet_id);
-    heartbeat_asap.store(true);
+    heartbeat_asap.store(FLAGS_heartbeat_asap_on_change);
   }
 
   size_t NumTablets() {
@@ -1000,6 +1009,12 @@ class HollowTSAdminService : public tserver::TabletServerAdminServiceIf {
     ChangeMetadata(*req, resp, &context);
   }
 
+  void MarkNonConcurrentIndexDone(
+      const tablet::ChangeMetadataRequestPB* req, tserver::ChangeMetadataResponsePB* resp,
+      rpc::RpcContext context) override {
+    ChangeMetadata(*req, resp, &context);
+  }
+
   void GetSafeTime(
       const tserver::GetSafeTimeRequestPB* req, tserver::GetSafeTimeResponsePB* resp,
       rpc::RpcContext context) override {
@@ -1070,6 +1085,14 @@ class HollowTSAdminService : public tserver::TabletServerAdminServiceIf {
                             tserver::GetPgSocketDirResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(GetActiveRbsInfo, tserver::GetActiveRbsInfoRequestPB,
                             tserver::GetActiveRbsInfoResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(TableBackfillChunk, tserver::TableBackfillChunkRequestPB,
+                            tserver::TableBackfillChunkResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(AlterTabletTier, tserver::AlterTabletTierRequestPB,
+                            tserver::AlterTabletTierResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(GetTabletTierInfo, tserver::GetTabletTierInfoRequestPB,
+                            tserver::GetTabletTierInfoResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(ClearRocksDBCache, tserver::ClearRocksDBCacheRequestPB,
+                            tserver::ClearRocksDBCacheResponsePB)
 #undef HOLLOW_UNSUPPORTED_METHOD
 
  private:
@@ -1204,6 +1227,9 @@ class HollowTSService : public tserver::TabletServerServiceIf {
   HOLLOW_UNSUPPORTED_METHOD(ProbeTransactionDeadlock, tserver::ProbeTransactionDeadlockRequestPB,
                             tserver::ProbeTransactionDeadlockResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(Truncate, tserver::TruncateRequestPB, tserver::TruncateResponsePB)
+  HOLLOW_UNSUPPORTED_METHOD(SetActiveTableIdsForMetrics,
+                            tserver::SetActiveTableIdsForMetricsRequestPB,
+                            tserver::SetActiveTableIdsForMetricsResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(GetTabletStatus, tserver::GetTabletStatusRequestPB,
                             tserver::GetTabletStatusResponsePB)
   HOLLOW_UNSUPPORTED_METHOD(GetMasterAddresses, tserver::GetMasterAddressesRequestPB,
@@ -1737,6 +1763,11 @@ class SimulatedMasterConsensusService : public consensus::ConsensusServiceIf {
     last_received.ToPB(status->mutable_last_received_current_leader());
     status->set_last_committed_idx(committed.index);
     committed.ToPB(status->mutable_last_applied());
+    if (FLAGS_simulated_master_ack_delay_ms > 0 && !req->ops().empty()) {
+      const auto mean = FLAGS_simulated_master_ack_delay_ms;
+      SleepFor(MonoDelta::FromMilliseconds(
+          mean * 3 / 4 + RandomUniformInt<int32_t>(0, std::max(mean / 2, 1))));
+    }
     context.RespondSuccess();
   }
 
@@ -1895,6 +1926,8 @@ class SimulatedMasterEncryptionService : public master::MasterEncryptionIf {
 
   SIMULATED_MASTER_UNSUPPORTED(ChangeEncryptionInfo, master::ChangeEncryptionInfoRequestPB,
                                master::ChangeEncryptionInfoResponsePB)
+  SIMULATED_MASTER_UNSUPPORTED(SetEncryptionAlgorithm, master::SetEncryptionAlgorithmRequestPB,
+                               master::SetEncryptionAlgorithmResponsePB)
   SIMULATED_MASTER_UNSUPPORTED(IsEncryptionEnabled, master::IsEncryptionEnabledRequestPB,
                                master::IsEncryptionEnabledResponsePB)
   SIMULATED_MASTER_UNSUPPORTED(AddUniverseKeys, master::AddUniverseKeysRequestPB,
@@ -3745,6 +3778,16 @@ class MasterLoadBench {
   void FinishSend(const string& method, bool ok, int64_t latency_us, MethodSchedule* schedule,
                   const std::shared_ptr<ScheduledRun>& run) {
     StatsFor(method).Record(ok, latency_us);
+    if (method == "TSHeartbeat" && !FLAGS_heartbeat_latency_log.empty()) {
+      std::lock_guard l(hb_log_mutex_);
+      if (!hb_log_) {
+        hb_log_ = fopen(FLAGS_heartbeat_latency_log.c_str(), "a");
+      }
+      if (hb_log_) {
+        fprintf(hb_log_, "%" PRId64 ",%" PRId64 ",%d\n", GetCurrentTimeMicros() / 1000,
+                latency_us, ok ? 1 : 0);
+      }
+    }
     if (schedule) {
       schedule->in_flight.store(false, std::memory_order_release);
     }
@@ -3752,6 +3795,9 @@ class MasterLoadBench {
       run->Notify();
     }
   }
+
+  std::mutex hb_log_mutex_;
+  FILE* hb_log_ = nullptr;
 
   void SendHeartbeat(HollowTServer* ts, MethodSchedule* schedule,
                      std::shared_ptr<ScheduledRun> run) {
@@ -4871,8 +4917,10 @@ class MasterLoadBench {
              "Bad config for tablet $0", tablet_id);
       for (const auto& peer : config.peers()) {
         auto* ts = registry_.Find(peer.permanent_uuid());
-        SCHECK(ts != nullptr, NotFound, "Tablet $0 names unknown tserver $1", tablet_id,
-               peer.permanent_uuid());
+        if (ts == nullptr) {
+          // A replica on the real tserver, which restores its own tablets.
+          continue;
+        }
         if (fields.size() == 5) {
           ts->SetConsensus(tablet_id, config, fields[4], term, schema_version);
         } else {
