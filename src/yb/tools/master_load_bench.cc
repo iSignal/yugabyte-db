@@ -308,7 +308,7 @@ class HollowTServer {
  public:
   HollowTServer(int index, uint64_t instance_seqno, CloudInfoPB cloud_info, string placement_uuid)
       : index_(index),
-        uuid_(StringPrintf("%032x", index + 1)),
+        uuid_(HexString(index + 1, 32)),
         instance_seqno_(instance_seqno),
         cloud_info_(std::move(cloud_info)),
         placement_uuid_(std::move(placement_uuid)) {}
@@ -3118,7 +3118,8 @@ class MasterLoadBench {
     }
     if (FLAGS_sql_file.empty()) {
       std::vector<string> files;
-      for (const auto* name : {"roles.sql", "extracted_YSQLDump_tablespaces", "extracted_YSQLDump"}) {
+      for (const auto* name :
+           {"roles.sql", "extracted_YSQLDump_tablespaces", "extracted_YSQLDump"}) {
         files.push_back(JoinPathSegments(dir, name));
       }
       FLAGS_sql_file = JoinStrings(files, ",");
@@ -3369,7 +3370,7 @@ class MasterLoadBench {
           Format("Simulated master port $0", port));
       // Tserver uuids count up from 1; these cannot collide with them.
       simulated_masters_.push_back(SimulatedMaster{
-          .uuid = StringPrintf("f%031x", i), .host_port = HostPort("127.0.0.1", port)});
+          .uuid = Format("f$0", HexString(i, 31)), .host_port = HostPort("127.0.0.1", port)});
     }
 
     master_service_thread_pool_ = std::make_shared<rpc::ThreadPool>(rpc::ThreadPoolOptions{
