@@ -192,6 +192,29 @@ tserver is given all N addresses. The number of masters and the port are fixed o
 is created: a `--resume` or `--from_snapshot` run takes both from `meta.txt`, and a snapshot made
 before this flag existed runs with one master.
 
+## Real masters and the relay
+
+`--num_real_masters=N` (default 1) makes the first N of the `--num_masters` masters real
+yb-master processes; the rest are simulated as above. Real master i listens on
+`--master_rpc_port + 20 * i` and `--master_web_port + 20 * i` and keeps its data in
+`master-data-<i>` (`master-data` for master 0). Hollow tservers send each call to the master
+they last saw leading: on a transport error they try the next master, on NOT_THE_LEADER they go to
+the leader the bench last saw. The CSV gets `master_leader_index` and, per leader change caused by
+a directive, `master_leader_change_sec`; master CPU, RSS and metrics are the leader's.
+
+Simulated masters acknowledge every write at once. When they are a majority of the voters, a sys
+catalog write commits without the real masters' log writes, so write latency injected with
+`--log_inject_latency` never reaches the heartbeat path. `--simulated_master_ack_delay_ms` delays
+their acknowledgements; with only real masters the injected latency applies as in production.
+
+`--use_relay=false` connects the real tserver to the masters directly. Hollow heartbeats are
+then built from the hollow tserver's own state only, and `ysql_connect` is not available. More
+than one real master needs `--use_relay=false`.
+
+`--heartbeat_asap_on_change=false` makes hollow tservers report a tablet change on the next
+periodic heartbeat instead of at once, as a real tserver does. `--heartbeat_latency_log=<file>`
+appends one `epoch_ms,latency_us,ok` line per TSHeartbeat.
+
 ## Load balancing
 
 The master's load balancer is on by default, on macOS and Linux alike; no flag is needed. The
@@ -255,6 +278,9 @@ overlap. Durations take `ms`, `s`, `m`, `h`.
 | `serial << ... >>` | Run the members in order; a sequential branch inside `parallel`. |
 | `parallel << ... >>` | Start all members together, end when the last one ends. |
 | `repeat count=N << ... >>` | Run the block N times in order. |
+| `master_stepdown` | Step the master leader down and wait for a new one. Needs `--num_real_masters` > 1. |
+| `master_kill <i\|leader>` | SIGKILL real master i (0-based) or the current leader; for the leader, wait for a new one. |
+| `master_start <i>` | Start a killed real master again on its data. |
 
 Repetition keys, shared by `sql`, `rpc` and `ysql_connect`:
 

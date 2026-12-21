@@ -63,6 +63,7 @@
 #include "yb/common/wire_protocol.h"
 #include "yb/common/ysql_operation_lease.h"
 
+#include "yb/consensus/consensus.proxy.h"
 #include "yb/consensus/consensus.service.h"
 #include "yb/consensus/metadata.pb.h"
 
@@ -178,6 +179,15 @@ DEFINE_NON_RUNTIME_string(data_dir, "",
     "only into the data_dir it was taken from.");
 DEFINE_NON_RUNTIME_string(csv_path, "",
     "Append long-format samples to this CSV file; empty = summary on stdout only.");
+DEFINE_NON_RUNTIME_bool(use_relay, true,
+    "Route the real tserver's master traffic through the capture relay: hollow heartbeats copy "
+    "its heartbeat as a template and ysql_connect replays its recorded catalog reads. false = "
+    "the real tserver talks to the masters directly, hollow heartbeats are built from their own "
+    "state only, and ysql_connect is unavailable.");
+DEFINE_NON_RUNTIME_int32(num_real_masters, 1,
+    "How many of the --num_masters masters are real yb-master processes. Real master i listens "
+    "on --master_rpc_port + 20 * i and --master_web_port + 20 * i; the rest are simulated. "
+    "More than one needs --use_relay=false. Fixed once the cluster is created.");
 DEFINE_NON_RUNTIME_bool(heartbeat_asap_on_change, true,
     "Heartbeat at once after a tablet change, as the real tserver does (TriggerASAP); false = "
     "report on the next periodic heartbeat.");
@@ -505,6 +515,13 @@ class HollowTServer {
     req->set_ts_hybrid_time(static_cast<uint64_t>(now_micros) << 12);
 
     req->set_rtt_us(last_rtt_us_);
+    // As the real heartbeater: without these the master resends its Raft config and every
+    // database's catalog version in each response.
+    req->set_config_index(master_config_index_);
+    if (!db_catalog_versions_.empty()) {
+      req->set_ysql_db_catalog_versions_fingerprint(
+          FingerprintCatalogVersions(db_catalog_versions_));
+    }
     if (cluster_config_version_ >= 0) {
       req->set_cluster_config_version(narrow_cast<int32_t>(cluster_config_version_));
     }
@@ -592,6 +609,9 @@ class HollowTServer {
     }
     if (resp.has_cluster_config_version()) {
       cluster_config_version_ = resp.cluster_config_version();
+    }
+    if (resp.has_master_config()) {
+      master_config_index_ = resp.master_config().committed_op_index();
     }
     if (resp.has_auto_flags_config()) {
       auto_flags_config_version_ = resp.auto_flags_config().config_version();
@@ -694,9 +714,11 @@ class HollowTServer {
   master::ListTabletServersRequestPB connectivity_req;
   master::ListTabletServersResponsePB connectivity_resp;
   rpc::RpcController connectivity_controller;
-  std::unique_ptr<master::MasterHeartbeatProxy> heartbeat_proxy;
-  std::unique_ptr<master::MasterYsqlLeaseProxy> lease_proxy;
-  std::unique_ptr<master::MasterClusterProxy> cluster_proxy;
+  // One per real master; master_idx is the one this tserver currently believes leads.
+  std::vector<std::unique_ptr<master::MasterHeartbeatProxy>> heartbeat_proxies;
+  std::vector<std::unique_ptr<master::MasterYsqlLeaseProxy>> lease_proxies;
+  std::vector<std::unique_ptr<master::MasterClusterProxy>> cluster_proxies;
+  std::atomic<int> master_idx{0};
 
  private:
   TabletInfoPtr FindOrAddTablet(const string& tablet_id) {
@@ -917,6 +939,7 @@ class HollowTServer {
   bool registration_in_flight_ GUARDED_BY(mutex_) = false;
   int32_t tablet_report_limit_ GUARDED_BY(mutex_) = 1000;
   int64_t cluster_config_version_ GUARDED_BY(mutex_) = -1;
+  int64_t master_config_index_ GUARDED_BY(mutex_) = 0;
   int64_t auto_flags_config_version_ GUARDED_BY(mutex_) = -1;
   std::optional<uint64_t> lease_epoch_ GUARDED_BY(mutex_);
   int64_t last_rtt_us_ GUARDED_BY(mutex_) = 0;
@@ -2937,6 +2960,19 @@ Result<std::vector<Directive>> ParseDirectives(
                     line_no);
       d.count = VERIFY_RESULT(ParseCount(it->second, line_no));
       RETURN_NOT_OK(parse_block());
+    } else if (d.kind == "master_stepdown") {
+      RETURN_NOT_OK(CheckKeys(d, {}));
+      SCHECK_FORMAT(d.arg.empty(), InvalidArgument, "Line $0: master_stepdown takes no argument",
+                    line_no);
+    } else if (d.kind == "master_kill" || d.kind == "master_start") {
+      RETURN_NOT_OK(CheckKeys(d, {}));
+      if (!(d.kind == "master_kill" && d.arg == "leader")) {
+        auto index = CheckedStoInt<int32_t>(d.arg);
+        SCHECK_FORMAT(index.ok() && *index >= 0 && *index < FLAGS_num_real_masters,
+                      InvalidArgument, "Line $0: $1 needs a real master index 0-$2$3", line_no,
+                      d.kind, FLAGS_num_real_masters - 1,
+                      d.kind == "master_kill" ? " or 'leader'" : "");
+      }
     } else {
       return STATUS_FORMAT(InvalidArgument, "Line $0: unknown directive '$1'", line_no, d.kind);
     }
@@ -3201,6 +3237,13 @@ class MasterLoadBench {
     }
     want_catalog_batch_ = FLAGS_ysql_connect_interval_ms > 0 || UsesYsqlConnect(scenario_);
 
+    SCHECK_GE(FLAGS_num_real_masters, 1, InvalidArgument, "--num_real_masters must be >= 1");
+    SCHECK_LE(FLAGS_num_real_masters, FLAGS_num_masters, InvalidArgument,
+              "--num_real_masters must be <= --num_masters");
+    SCHECK(FLAGS_num_real_masters == 1 || !FLAGS_use_relay, InvalidArgument,
+           "--num_real_masters > 1 needs --use_relay=false");
+    SCHECK(FLAGS_use_relay || !want_catalog_batch_, InvalidArgument,
+           "ysql_connect needs --use_relay");
     master_addr_ = HostPort("127.0.0.1", FLAGS_master_rpc_port);
     start_time_ = MonoTime::Now();
     RETURN_NOT_OK(OpenCsv());
@@ -3216,11 +3259,13 @@ class MasterLoadBench {
       // the real tserver.
       RETURN_NOT_OK(SetClusterPlacement(RealTServerReplication()));
     }
-    mirror_state_ = std::make_unique<MirrorState>();
-    relay_ = std::make_unique<TcpRelay>(
-        narrow_cast<uint16_t>(FLAGS_relay_port), narrow_cast<uint16_t>(FLAGS_master_rpc_port),
-        mirror_state_.get());
-    RETURN_NOT_OK(relay_->Start());
+    if (FLAGS_use_relay) {
+      mirror_state_ = std::make_unique<MirrorState>();
+      relay_ = std::make_unique<TcpRelay>(
+          narrow_cast<uint16_t>(FLAGS_relay_port), narrow_cast<uint16_t>(FLAGS_master_rpc_port),
+          mirror_state_.get());
+      RETURN_NOT_OK(relay_->Start());
+    }
     RETURN_NOT_OK(StartRealTserver());
     RETURN_NOT_OK(StartHollowTservers());
     if (restoring_) {
@@ -3231,7 +3276,9 @@ class MasterLoadBench {
 
     SetPhase(restoring_ ? "restore" : "register");
     scheduler_thread_ = std::thread([this] { SchedulerLoop(); });
-    replay_thread_ = std::thread([this] { ReplayLoop(); });
+    if (mirror_state_) {
+      replay_thread_ = std::thread([this] { ReplayLoop(); });
+    }
     RETURN_NOT_OK(WaitForRegistration());
 
     if (restoring_) {
@@ -3353,7 +3400,7 @@ class MasterLoadBench {
   // Before the master starts: a new master asks every address for its uuid, and a restarted one
   // needs their votes.
   Status StartSimulatedMasters() {
-    if (FLAGS_num_masters <= 1) {
+    if (FLAGS_num_masters <= FLAGS_num_real_masters) {
       return Status::OK();
     }
     const auto instance_seqno = static_cast<uint64_t>(GetCurrentTimeMicros());
@@ -3362,7 +3409,7 @@ class MasterLoadBench {
     builder.set_num_reactors(2);
     master_messenger_ = VERIFY_RESULT(builder.Build());
     auto factory = rpc::CreateConnectionContextFactory<rpc::YBInboundConnectionContext>();
-    for (int i = 1; i < FLAGS_num_masters; ++i) {
+    for (int i = 1; i <= FLAGS_num_masters - FLAGS_num_real_masters; ++i) {
       const auto port = narrow_cast<uint16_t>(FLAGS_simulated_master_port + i - 1);
       RETURN_NOT_OK_PREPEND(
           master_messenger_->ListenAddress(
@@ -3409,24 +3456,122 @@ class MasterLoadBench {
     RETURN_NOT_OK(master_messenger_->StartAcceptor());
     LOG(INFO) << "Started " << simulated_masters_.size() << " simulated masters on ports "
               << FLAGS_simulated_master_port << "-"
-              << FLAGS_simulated_master_port + FLAGS_num_masters - 2;
+              << FLAGS_simulated_master_port + simulated_masters_.size() - 1;
     return Status::OK();
   }
 
-  // The spawned master, reached at the given port, then the simulated ones.
-  string MasterAddresses(int spawned_master_port) const {
-    auto result = Format("127.0.0.1:$0", spawned_master_port);
+  // The real masters, then the simulated ones; with via_relay the first real master is
+  // reached through the relay.
+  string MasterAddresses(bool via_relay) const {
+    string result;
+    for (int i = 0; i < FLAGS_num_real_masters; ++i) {
+      result += (i ? "," : "") +
+          Format("127.0.0.1:$0", via_relay && i == 0 ? FLAGS_relay_port : RealMasterRpcPort(i));
+    }
     for (const auto& master : simulated_masters_) {
       result += "," + master.host_port.ToString();
     }
     return result;
   }
 
+  static int RealMasterRpcPort(int i) { return FLAGS_master_rpc_port + 20 * i; }
+  static int RealMasterWebPort(int i) { return FLAGS_master_web_port + 20 * i; }
+  static string RealMasterSuffix(int i) { return i == 0 ? "" : Format("-$0", i); }
+  static string RealMasterDataDir(int i) { return kMasterDataDir + RealMasterSuffix(i); }
+
+  struct RealMaster {
+    HostPort rpc;
+    int web_port = 0;
+    string pid_name;
+    string program;
+    std::vector<string> argv;
+    string uuid;  // from GetMasterRegistration
+    std::unique_ptr<Subprocess> process;
+    bool killed = false;  // stopped by master_kill; not an error
+  };
+
+  HostPort LeaderAddr() const {
+    return HostPort("127.0.0.1", RealMasterRpcPort(leader_idx_.load()));
+  }
+
+  std::unique_ptr<master::MasterClusterProxy> ClusterProxy() {
+    return std::make_unique<master::MasterClusterProxy>(proxy_cache_.get(), LeaderAddr());
+  }
+
+  // Asks every running real master for its role and records the leader.
+  Status RefreshLeader() {
+    for (int i = 0; i < FLAGS_num_real_masters; ++i) {
+      {
+        std::lock_guard l(masters_mutex_);
+        if (masters_[i].killed || !masters_[i].process) {
+          continue;
+        }
+      }
+      master::MasterClusterProxy proxy(proxy_cache_.get(), masters_[i].rpc);
+      master::GetMasterRegistrationRequestPB req;
+      master::GetMasterRegistrationResponsePB resp;
+      rpc::RpcController controller;
+      controller.set_timeout(2s);
+      if (!proxy.GetMasterRegistration(req, &resp, &controller).ok() || resp.has_error()) {
+        continue;
+      }
+      {
+        std::lock_guard l(masters_mutex_);
+        masters_[i].uuid = resp.instance_id().permanent_uuid();
+      }
+      if (resp.role() == PeerRole::LEADER) {
+        if (leader_idx_.exchange(i) != i) {
+          LOG(INFO) << "Master leader is real master " << i << " (" << masters_[i].rpc << ")";
+        }
+        return Status::OK();
+      }
+    }
+    return STATUS(NotFound, "No real master is leader");
+  }
+
+  // Retries f across a master leader change.
+  template <class F>
+  Status WithLeaderRetry(const char* what, const F& f) {
+    const auto deadline = MonoTime::Now() + 120s;
+    while (true) {
+      auto status = f();
+      if (status.ok() || MonoTime::Now() >= deadline) {
+        return status;
+      }
+      YB_LOG_EVERY_N_SECS(INFO, 5) << what << ": " << status << "; finding the master leader";
+      WARN_NOT_OK(RefreshLeader(), "Master leader");
+      SleepFor(500ms);
+    }
+  }
+
   Status StartMaster() {
-    const auto data_dir = JoinPathSegments(FLAGS_data_dir, kMasterDataDir);
-    const auto log_dir = JoinPathSegments(FLAGS_data_dir, "master-logs");
+    masters_.resize(FLAGS_num_real_masters);
+    for (int i = 0; i < FLAGS_num_real_masters; ++i) {
+      RETURN_NOT_OK(StartRealMaster(i));
+    }
+    return WaitForMasterLeader();
+  }
+
+  Status StartRealMasterProcess(int i) {
+    auto& m = masters_[i];
+    m.process = std::make_unique<Subprocess>(m.program, m.argv);
+    RETURN_NOT_OK(m.process->Start());
+    m.killed = false;
+    LOG(INFO) << "Started yb-master " << i << " pid " << m.process->pid() << " on " << m.rpc;
+    // Lets the next run kill this master if the driver dies without cleaning up.
+    std::ofstream(PidFilePath(m.pid_name)) << m.process->pid() << "\n";
+    return Status::OK();
+  }
+
+  Status StartRealMaster(int i) {
+    const auto data_dir = JoinPathSegments(FLAGS_data_dir, RealMasterDataDir(i));
+    const auto log_dir = JoinPathSegments(FLAGS_data_dir, "master-logs" + RealMasterSuffix(i));
+    auto& m = masters_[i];
+    m.rpc = HostPort("127.0.0.1", RealMasterRpcPort(i));
+    m.web_port = RealMasterWebPort(i);
+    m.pid_name = "master" + RealMasterSuffix(i);
     auto* env = Env::Default();
-    RETURN_NOT_OK(KillLeftoverProcess(env, "master", "yb-master"));
+    RETURN_NOT_OK(KillLeftoverProcess(env, m.pid_name, "yb-master"));
     // A fresh run starts from an empty catalog; a restore already placed the data root.
     RETURN_NOT_OK(ResetDir(log_dir));
     if (!restoring_) {
@@ -3437,20 +3582,22 @@ class MasterLoadBench {
         FLAGS_master_bin,
         "--fs_data_dirs=" + data_dir,
         "--log_dir=" + log_dir,
-        Format("--rpc_bind_addresses=127.0.0.1:$0", FLAGS_master_rpc_port),
-        "--master_addresses=" + MasterAddresses(FLAGS_master_rpc_port),
+        Format("--rpc_bind_addresses=127.0.0.1:$0", RealMasterRpcPort(i)),
+        "--master_addresses=" + MasterAddresses(/* via_relay= */ false),
         "--webserver_interface=127.0.0.1",
-        Format("--webserver_port=$0", FLAGS_master_web_port),
+        Format("--webserver_port=$0", RealMasterWebPort(i)),
         Format("--replication_factor=$0", FLAGS_replication_factor),
         "--enable_load_balancing=true",
         "--enable_ysql=true",
         "--max_create_tablets_per_ts=1000000",
         "--callhome_enabled=false",
-        // Every address the master hands out (leader hostport, master_config peers) must point at
-        // the relay so the real tserver's traffic stays capturable; with use_private_ip=never
-        // (the default) clients always prefer the broadcast address.
-        Format("--server_broadcast_addresses=127.0.0.1:$0", FLAGS_relay_port),
     };
+    if (FLAGS_use_relay) {
+      // Every address the master hands out (leader hostport, master_config peers) must point at
+      // the relay so the real tserver's traffic stays capturable; with use_private_ip=never
+      // (the default) clients always prefer the broadcast address.
+      argv.push_back(Format("--server_broadcast_addresses=127.0.0.1:$0", FLAGS_relay_port));
+    }
     const std::vector<string> extra_flags =
         strings::Split(FLAGS_master_flags, ",", strings::SkipEmpty());
     argv.insert(argv.end(), extra_flags.begin(), extra_flags.end());
@@ -3460,51 +3607,59 @@ class MasterLoadBench {
       argv.insert(argv.begin(), {"taskset", "-c", FLAGS_master_cpus});
       program = "taskset";
     }
-    master_process_ = std::make_unique<Subprocess>(program, argv);
-    RETURN_NOT_OK(master_process_->Start());
-    LOG(INFO) << "Started yb-master pid " << master_process_->pid();
-    // Lets the next run kill this master if the driver dies without cleaning up.
-    std::ofstream(PidFilePath("master")) << master_process_->pid() << "\n";
+    m.program = program;
+    m.argv = argv;
+    return StartRealMasterProcess(i);
+  }
 
-    // Master is usable once ListTabletServers succeeds (sys catalog loaded, leader elected).
-    rpc::MessengerBuilder builder("bench-driver");
-    builder.set_metric_entity(metric_entity_);
-    builder.set_num_reactors(FLAGS_driver_reactors);
-    builder.set_num_connections_to_server(
-        FLAGS_connections_to_master > 0 ? FLAGS_connections_to_master : FLAGS_num_tservers);
-    messenger_ = VERIFY_RESULT(builder.Build());
-    proxy_cache_ = std::make_unique<rpc::ProxyCache>(messenger_.get());
-    cluster_proxy_ = std::make_unique<master::MasterClusterProxy>(proxy_cache_.get(),
-                                                                  master_addr_);
-    generic_proxy_ = proxy_cache_->GetProxy(
-        master_addr_, /* protocol= */ nullptr, /* resolve_cache_timeout= */ MonoDelta());
+  Status WaitForMasterLeader() {
+    if (!messenger_) {
+      rpc::MessengerBuilder builder("bench-driver");
+      builder.set_metric_entity(metric_entity_);
+      builder.set_num_reactors(FLAGS_driver_reactors);
+      builder.set_num_connections_to_server(
+          FLAGS_connections_to_master > 0 ? FLAGS_connections_to_master : FLAGS_num_tservers);
+      messenger_ = VERIFY_RESULT(builder.Build());
+      proxy_cache_ = std::make_unique<rpc::ProxyCache>(messenger_.get());
+    }
+    // A master is usable once ListTabletServers succeeds (sys catalog loaded, leader elected).
     const auto deadline = MonoTime::Now() + 60s;
     while (true) {
-      master::ListTabletServersRequestPB req;
-      master::ListTabletServersResponsePB resp;
-      rpc::RpcController controller;
-      controller.set_timeout(5s);
-      auto status = cluster_proxy_->ListTabletServers(req, &resp, &controller);
-      if (status.ok() && !resp.has_error()) {
-        break;
+      if (RefreshLeader().ok()) {
+        master::ListTabletServersRequestPB req;
+        master::ListTabletServersResponsePB resp;
+        rpc::RpcController controller;
+        controller.set_timeout(5s);
+        auto status = ClusterProxy()->ListTabletServers(req, &resp, &controller);
+        if (status.ok() && !resp.has_error()) {
+          break;
+        }
       }
       RETURN_NOT_OK(CheckMasterAlive());
       SCHECK(MonoTime::Now() < deadline, TimedOut, "Master did not become ready");
       SleepFor(500ms);
     }
-    LOG(INFO) << "Master is ready";
+    LOG(INFO) << "Master is ready; leader is real master " << leader_idx_.load();
     return Status::OK();
   }
 
   // IsRunning() sees an unreaped child as alive; WaitNoBlock reaps it and reports the exit.
   Status CheckMasterAlive() {
-    int exit_code = 0;
-    const auto status = master_process_->WaitNoBlock(&exit_code);
-    if (status.IsTimedOut()) {
-      return Status::OK();
+    std::lock_guard l(masters_mutex_);
+    for (size_t i = 0; i < masters_.size(); ++i) {
+      auto& m = masters_[i];
+      if (m.killed || !m.process) {
+        continue;
+      }
+      int exit_code = 0;
+      const auto status = m.process->WaitNoBlock(&exit_code);
+      if (status.IsTimedOut()) {
+        continue;
+      }
+      RETURN_NOT_OK(status);
+      return STATUS_FORMAT(RuntimeError, "yb-master $0 exited with status $1", i, exit_code);
     }
-    RETURN_NOT_OK(status);
-    return STATUS_FORMAT(RuntimeError, "yb-master exited with status $0", exit_code);
+    return Status::OK();
   }
 
   Status InstallTsearchRules(Env* env) {
@@ -3537,8 +3692,8 @@ class MasterLoadBench {
         Format("--rpc_bind_addresses=127.0.0.1:$0", FLAGS_tserver_rpc_port),
         "--webserver_interface=127.0.0.1",
         Format("--webserver_port=$0", FLAGS_tserver_web_port),
-        // Heartbeats reach the master through the relay, where they are captured.
-        "--tserver_master_addrs=" + MasterAddresses(FLAGS_relay_port),
+        // With the relay, heartbeats reach the master through it, where they are captured.
+        "--tserver_master_addrs=" + MasterAddresses(FLAGS_use_relay),
         Format("--heartbeat_interval_ms=$0", FLAGS_heartbeat_interval_ms),
         "--enable_ysql=true",
         "--start_pgsql_proxy",
@@ -3580,12 +3735,16 @@ class MasterLoadBench {
       Endpoint bound_endpoint;
       RETURN_NOT_OK(messenger_->ListenAddress(factory, Endpoint(), &bound_endpoint));
       ts->SetHostPort(HostPort("127.0.0.1", bound_endpoint.port()));
-      ts->heartbeat_proxy = std::make_unique<master::MasterHeartbeatProxy>(
-          proxy_cache_.get(), master_addr_);
-      ts->lease_proxy = std::make_unique<master::MasterYsqlLeaseProxy>(
-          proxy_cache_.get(), master_addr_);
-      ts->cluster_proxy = std::make_unique<master::MasterClusterProxy>(
-          proxy_cache_.get(), master_addr_);
+      for (int m = 0; m < FLAGS_num_real_masters; ++m) {
+        const HostPort addr("127.0.0.1", RealMasterRpcPort(m));
+        ts->heartbeat_proxies.push_back(
+            std::make_unique<master::MasterHeartbeatProxy>(proxy_cache_.get(), addr));
+        ts->lease_proxies.push_back(
+            std::make_unique<master::MasterYsqlLeaseProxy>(proxy_cache_.get(), addr));
+        ts->cluster_proxies.push_back(
+            std::make_unique<master::MasterClusterProxy>(proxy_cache_.get(), addr));
+      }
+      ts->master_idx.store(leader_idx_.load());
       registry_.Add(std::move(ts));
     }
     read_proxy_ = std::make_unique<tserver::TabletServerServiceProxy>(
@@ -3800,6 +3959,24 @@ class MasterLoadBench {
   std::mutex hb_log_mutex_;
   FILE* hb_log_ = nullptr;
 
+  // After a failed call: go to the master the bench last saw leading. When that is the one that
+  // failed, stay on NOT_THE_LEADER (an elected leader answers so until its catalog is loaded)
+  // and try the next master on a transport error (it may be dead).
+  void MoveToNextMaster(HollowTServer* ts, bool transport_error) {
+    const int n = static_cast<int>(ts->heartbeat_proxies.size());
+    if (n <= 1) {
+      return;
+    }
+    const int cur = ts->master_idx.load();
+    const int leader = leader_idx_.load();
+    const int next = leader != cur ? leader : transport_error ? (cur + 1) % n : cur;
+    if (next != cur) {
+      ts->master_idx.store(next);
+      YB_LOG_EVERY_N_SECS(INFO, 1) << "Hollow tserver " << ts->index() + 1 << ": master " << cur
+                                   << " -> " << next << " (leader seen: " << leader << ")";
+    }
+  }
+
   void SendHeartbeat(HollowTServer* ts, MethodSchedule* schedule,
                      std::shared_ptr<ScheduledRun> run) {
     string universe_uuid;
@@ -3826,7 +4003,7 @@ class MasterLoadBench {
     ts->hb_controller.Reset();
     ts->hb_controller.set_timeout(15s);
     ts->heartbeat_sent_time = MonoTime::Now();
-    ts->heartbeat_proxy->TSHeartbeatAsync(
+    ts->heartbeat_proxies[ts->master_idx.load()]->TSHeartbeatAsync(
         ts->hb_req, &ts->hb_resp, &ts->hb_controller, [this, ts, schedule, run] {
           HandleHeartbeatResponse(ts, schedule, run);
         });
@@ -3840,6 +4017,7 @@ class MasterLoadBench {
     if (!status.ok()) {
       YB_LOG_EVERY_N_SECS(WARNING, 10)
           << "Heartbeat from " << ts->uuid() << " failed: " << status;
+      MoveToNextMaster(ts, /* transport_error= */ true);
       ts->HandleHeartbeatFailure();
       FinishSend("TSHeartbeat", false, rtt_us, schedule, run);
       return;
@@ -3858,6 +4036,9 @@ class MasterLoadBench {
       YB_LOG_EVERY_N_SECS(WARNING, 10)
           << "Heartbeat from " << ts->uuid() << " rejected: "
           << resp.error().ShortDebugString();
+      if (resp.error().code() == master::MasterErrorPB::NOT_THE_LEADER) {
+        MoveToNextMaster(ts, /* transport_error= */ false);
+      }
       ts->HandleHeartbeatFailure();
       FinishSend("TSHeartbeat", false, rtt_us, schedule, run);
       return;
@@ -3881,11 +4062,16 @@ class MasterLoadBench {
     ts->lease_controller.Reset();
     ts->lease_controller.set_timeout(10s);
     ts->lease_sent_time = MonoTime::Now();
-    ts->lease_proxy->RefreshYsqlLeaseAsync(
+    ts->lease_proxies[ts->master_idx.load()]->RefreshYsqlLeaseAsync(
         req, &ts->lease_resp, &ts->lease_controller, [this, ts, schedule, run] {
           const auto latency_us = (MonoTime::Now() - ts->lease_sent_time).ToMicroseconds();
           const auto status = ts->lease_controller.status();
           const bool ok = status.ok() && !ts->lease_resp.has_error();
+          if (!status.ok() || (ts->lease_resp.has_error() &&
+                               ts->lease_resp.error().code() ==
+                                   master::MasterErrorPB::NOT_THE_LEADER)) {
+            MoveToNextMaster(ts, /* transport_error= */ !status.ok());
+          }
           if (!ok) {
             YB_LOG_EVERY_N_SECS(WARNING, 10)
                 << "Lease refresh from " << ts->uuid() << " failed: "
@@ -3904,13 +4090,18 @@ class MasterLoadBench {
     ts->connectivity_controller.Reset();
     ts->connectivity_controller.set_timeout(15s);
     ts->connectivity_sent_time = MonoTime::Now();
-    ts->cluster_proxy->ListTabletServersAsync(
+    ts->cluster_proxies[ts->master_idx.load()]->ListTabletServersAsync(
         ts->connectivity_req, &ts->connectivity_resp, &ts->connectivity_controller,
         [this, ts, schedule, run] {
           const auto latency_us =
               (MonoTime::Now() - ts->connectivity_sent_time).ToMicroseconds();
           const auto status = ts->connectivity_controller.status();
           const bool ok = status.ok() && !ts->connectivity_resp.has_error();
+          if (!status.ok() || (ts->connectivity_resp.has_error() &&
+                               ts->connectivity_resp.error().code() ==
+                                   master::MasterErrorPB::NOT_THE_LEADER)) {
+            MoveToNextMaster(ts, /* transport_error= */ !status.ok());
+          }
           if (!ok) {
             YB_LOG_EVERY_N_SECS(WARNING, 10)
                 << "ListTabletServers from " << ts->uuid() << " failed: "
@@ -3955,9 +4146,12 @@ class MasterLoadBench {
     call->response.reset(DynamicFactory().GetPrototype(info.descriptor->output_type())->New());
     call->controller.set_timeout(15s);
     call->sent = MonoTime::Now();
-    generic_proxy_->AsyncRequest(
+    auto proxy = proxy_cache_->GetProxy(
+        LeaderAddr(), /* protocol= */ nullptr, /* resolve_cache_timeout= */ MonoDelta());
+    proxy->AsyncRequest(
         &call->remote_method, /* method_metrics= */ nullptr, *call->request,
-        call->response.get(), &call->controller, [this, ts, method, call, schedule, run] {
+        call->response.get(), &call->controller,
+        [this, ts, method, call, schedule, run, proxy] {
           const auto latency_us = (MonoTime::Now() - call->sent).ToMicroseconds();
           const auto status = call->controller.status();
           const auto* error_field = call->response->GetDescriptor()->FindFieldByName("error");
@@ -4170,9 +4364,11 @@ class MasterLoadBench {
       }
       call->response.reset(response_prototype->New());
       call->controller.set_timeout(15s);
-      generic_proxy_->AsyncRequest(
+      auto proxy = proxy_cache_->GetProxy(
+          LeaderAddr(), /* protocol= */ nullptr, /* resolve_cache_timeout= */ MonoDelta());
+      proxy->AsyncRequest(
           &call->method, /* method_metrics= */ nullptr, *call->request, call->response.get(),
-          &call->controller, [this, call, key] {
+          &call->controller, [this, call, key, proxy] {
             mirror_state_->RecordReplay(key, call->controller.status().ok());
           });
       if (i % 32 == 31) {
@@ -4190,7 +4386,10 @@ class MasterLoadBench {
       master::ListTabletServersResponsePB resp;
       rpc::RpcController controller;
       controller.set_timeout(10s);
-      auto status = cluster_proxy_->ListTabletServers(req, &resp, &controller);
+      auto status = ClusterProxy()->ListTabletServers(req, &resp, &controller);
+      if (!status.ok() || resp.has_error()) {
+        WARN_NOT_OK(RefreshLeader(), "Master leader");
+      }
       int live = 0;
       if (status.ok() && !resp.has_error()) {
         for (const auto& server : resp.servers()) {
@@ -4270,19 +4469,30 @@ class MasterLoadBench {
     master::ChangeLoadBalancerStateResponsePB resp;
     rpc::RpcController controller;
     controller.set_timeout(30s);
-    RETURN_NOT_OK(cluster_proxy_->ChangeLoadBalancerState(req, &resp, &controller));
-    SCHECK(!resp.has_error(), RuntimeError, "ChangeLoadBalancerState: $0",
-           resp.error().ShortDebugString());
+    RETURN_NOT_OK(WithLeaderRetry("ChangeLoadBalancerState", [&]() -> Status {
+      resp.Clear();
+      controller.Reset();
+      controller.set_timeout(30s);
+      RETURN_NOT_OK(ClusterProxy()->ChangeLoadBalancerState(req, &resp, &controller));
+      SCHECK(!resp.has_error(), RuntimeError, "ChangeLoadBalancerState: $0",
+             resp.error().ShortDebugString());
+      return Status::OK();
+    }));
     LOG(INFO) << "Load balancer " << (enabled ? "enabled" : "disabled");
     return Status::OK();
   }
 
   Status SetClusterPlacement(const ReplicationInfoPB& replication) {
+    return WithLeaderRetry("SetClusterPlacement",
+                           [&] { return SetClusterPlacementOnce(replication); });
+  }
+
+  Status SetClusterPlacementOnce(const ReplicationInfoPB& replication) {
     master::GetMasterClusterConfigRequestPB get_req;
     master::GetMasterClusterConfigResponsePB get_resp;
     rpc::RpcController controller;
     controller.set_timeout(30s);
-    RETURN_NOT_OK(cluster_proxy_->GetMasterClusterConfig(get_req, &get_resp, &controller));
+    RETURN_NOT_OK(ClusterProxy()->GetMasterClusterConfig(get_req, &get_resp, &controller));
     SCHECK(!get_resp.has_error(), RuntimeError, "GetMasterClusterConfig: $0",
            get_resp.error().ShortDebugString());
     master::ChangeMasterClusterConfigRequestPB change_req;
@@ -4292,7 +4502,7 @@ class MasterLoadBench {
     controller.Reset();
     controller.set_timeout(30s);
     RETURN_NOT_OK(
-        cluster_proxy_->ChangeMasterClusterConfig(change_req, &change_resp, &controller));
+        ClusterProxy()->ChangeMasterClusterConfig(change_req, &change_resp, &controller));
     SCHECK(!change_resp.has_error(), RuntimeError, "ChangeMasterClusterConfig: $0",
            change_resp.error().ShortDebugString());
     LOG(INFO) << "Cluster default placement: " << replication.ShortDebugString();
@@ -4302,7 +4512,7 @@ class MasterLoadBench {
   Result<client::YBClient*> Client() {
     if (!client_) {
       client_ = VERIFY_RESULT(client::YBClientBuilder()
-          .add_master_server_addr(master_addr_.ToString())
+          .add_master_server_addr(MasterAddresses(/* via_relay= */ false))
           .default_admin_operation_timeout(MonoDelta::FromSeconds(600))
           .Build());
     }
@@ -4425,12 +4635,80 @@ class MasterLoadBench {
       for (const auto& r : results) {
         RETURN_NOT_OK(r);
       }
+    } else if (d.kind == "master_stepdown") {
+      status = MasterStepDown();
+    } else if (d.kind == "master_kill") {
+      status = MasterKill(d.arg == "leader" ? leader_idx_.load() : std::stoi(d.arg));
+    } else if (d.kind == "master_start") {
+      status = MasterStart(std::stoi(d.arg));
     } else {
       return STATUS_FORMAT(InvalidArgument, "Unknown directive $0", d.kind);
     }
     LOG(INFO) << "Directive line " << d.line << " took "
               << (MonoTime::Now() - started).ToSeconds() << "s: " << status;
     return status;
+  }
+
+  // Waits until a real master other than old_leader leads, and logs how long that took.
+  Status WaitForNewLeader(int old_leader, MonoTime since) {
+    const auto deadline = MonoTime::Now() + 120s;
+    while (!(RefreshLeader().ok() && leader_idx_.load() != old_leader)) {
+      SCHECK(MonoTime::Now() < deadline, TimedOut, "No new master leader");
+      SleepFor(100ms);
+    }
+    const auto secs = (MonoTime::Now() - since).ToSeconds();
+    LOG(INFO) << "New master leader: real master " << leader_idx_.load() << " after " << secs
+              << "s";
+    WriteCsvRow("master_leader_change_sec", Format("$0", secs));
+    return Status::OK();
+  }
+
+  Status MasterStepDown() {
+    SCHECK_GT(FLAGS_num_real_masters, 1, IllegalState, "master_stepdown needs 2+ real masters");
+    RETURN_NOT_OK(RefreshLeader());
+    const int old_leader = leader_idx_.load();
+    string uuid;
+    {
+      std::lock_guard l(masters_mutex_);
+      uuid = masters_[old_leader].uuid;
+    }
+    consensus::ConsensusServiceProxy proxy(proxy_cache_.get(), LeaderAddr());
+    consensus::LeaderStepDownRequestPB req;
+    req.set_dest_uuid(uuid);
+    req.set_tablet_id(master::kSysCatalogTabletId);
+    consensus::LeaderStepDownResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(30s);
+    const auto started = MonoTime::Now();
+    RETURN_NOT_OK(proxy.LeaderStepDown(req, &resp, &controller));
+    SCHECK(!resp.has_error(), RuntimeError, "LeaderStepDown: $0",
+           resp.error().ShortDebugString());
+    LOG(INFO) << "Master leader " << old_leader << " stepped down";
+    return WaitForNewLeader(old_leader, started);
+  }
+
+  Status MasterKill(int i) {
+    {
+      std::lock_guard l(masters_mutex_);
+      auto& m = masters_[i];
+      SCHECK(m.process && !m.killed, IllegalState, Format("Real master $0 is not running", i));
+      m.killed = true;
+      RETURN_NOT_OK(m.process->Kill(SIGKILL));
+      int exit_code = 0;
+      WARN_NOT_OK(m.process->Wait(&exit_code), "Wait for killed master");
+    }
+    const auto started = MonoTime::Now();
+    LOG(INFO) << "Killed real master " << i;
+    if (i == leader_idx_.load() && FLAGS_num_real_masters > 1) {
+      return WaitForNewLeader(i, started);
+    }
+    return Status::OK();
+  }
+
+  Status MasterStart(int i) {
+    std::lock_guard l(masters_mutex_);
+    SCHECK(masters_[i].killed, IllegalState, Format("Real master $0 is running", i));
+    return StartRealMasterProcess(i);
   }
 
   // Sleeps in slices so a stop or shutdown is seen promptly.
@@ -4747,7 +5025,7 @@ class MasterLoadBench {
   // increments the catalog version of every database: a DDL running at that time fails with a
   // conflict. The publication is the last object the master creates.
   Status WaitForListenNotifyObjects() {
-    server::GenericServiceProxy proxy(proxy_cache_.get(), master_addr_);
+    server::GenericServiceProxy proxy(proxy_cache_.get(), LeaderAddr());
     server::GetFlagRequestPB req;
     server::GetFlagResponsePB resp;
     rpc::RpcController controller;
@@ -4781,9 +5059,9 @@ class MasterLoadBench {
                       z.placement_uuid.empty() ? "" : "/" + z.placement_uuid, allocation_[i]);
     }
     return Format("num_tservers=$0\nreplication_factor=$1\nnum_masters=$2\n"
-                  "simulated_master_port=$3\n$4",
+                  "simulated_master_port=$3\nnum_real_masters=$4\n$5",
                   FLAGS_num_tservers, FLAGS_replication_factor, FLAGS_num_masters,
-                  FLAGS_simulated_master_port, zones);
+                  FLAGS_simulated_master_port, FLAGS_num_real_masters, zones);
   }
 
   Status LoadRegistryMeta() {
@@ -4794,6 +5072,7 @@ class MasterLoadBench {
     allocation_.clear();
     // A snapshot from before simulated masters has the spawned master alone.
     FLAGS_num_masters = 1;
+    FLAGS_num_real_masters = 1;
     string line;
     while (std::getline(meta, line)) {
       const auto eq = line.find('=');
@@ -4808,6 +5087,8 @@ class MasterLoadBench {
         FLAGS_num_masters = value;
       } else if (key == "simulated_master_port") {
         FLAGS_simulated_master_port = value;
+      } else if (key == "num_real_masters") {
+        FLAGS_num_real_masters = value;
       } else {
         const std::vector<string> parts = strings::Split(key, "/");
         SCHECK_FORMAT(parts.size() == 3 || parts.size() == 4, Corruption, "$0: bad zone '$1'",
@@ -4859,16 +5140,29 @@ class MasterLoadBench {
       replay_thread_.join();
     }
     RETURN_NOT_OK(StopProcess(&tserver_process_, "tserver"));
-    RETURN_NOT_OK(StopProcess(&master_process_, "master"));
+    for (auto& m : masters_) {
+      if (m.killed) {
+        m.process.reset();
+      }
+      RETURN_NOT_OK(StopProcess(&m.process, m.pid_name));
+    }
     // The load balancer may have changed hollow tablets since the registry was written.
     RETURN_NOT_OK(WriteRegistry());
 
     RETURN_NOT_OK(ResetDir(FLAGS_snapshot_dir));
-    for (const auto* entry : {kMasterDataDir, kTServerDataDir, kSnapshotTablets, kSnapshotMeta}) {
+    for (const auto& entry : SnapshotEntries()) {
       RETURN_NOT_OK(CopyTree(JoinPathSegments(FLAGS_data_dir, entry), FLAGS_snapshot_dir));
     }
     LOG(INFO) << "Snapshot written to " << FLAGS_snapshot_dir;
     return Status::OK();
+  }
+
+  std::vector<string> SnapshotEntries() const {
+    std::vector<string> entries = {kTServerDataDir, kSnapshotTablets, kSnapshotMeta};
+    for (int i = 0; i < FLAGS_num_real_masters; ++i) {
+      entries.push_back(RealMasterDataDir(i));
+    }
+    return entries;
   }
 
   Status StopProcess(std::unique_ptr<Subprocess>* process, const string& name) {
@@ -4888,7 +5182,13 @@ class MasterLoadBench {
     SCHECK_FORMAT(Env::Default()->FileExists(JoinPathSegments(FLAGS_from_snapshot, kSnapshotMeta)),
                   NotFound, "No $0 in $1", kSnapshotMeta, FLAGS_from_snapshot);
     RETURN_NOT_OK(Env::Default()->CreateDirs(FLAGS_data_dir));
-    for (const auto* entry : {kMasterDataDir, kTServerDataDir, kSnapshotTablets, kSnapshotMeta}) {
+    // num_real_masters is only known after meta.txt is read; take every master dir there is.
+    std::vector<string> entries = {kTServerDataDir, kSnapshotTablets, kSnapshotMeta};
+    for (int i = 0; Env::Default()->FileExists(
+             JoinPathSegments(FLAGS_from_snapshot, RealMasterDataDir(i))); ++i) {
+      entries.push_back(RealMasterDataDir(i));
+    }
+    for (const auto& entry : entries) {
       const auto target = JoinPathSegments(FLAGS_data_dir, entry);
       if (Env::Default()->FileExists(target)) {
         RETURN_NOT_OK(Env::Default()->DeleteRecursively(target));
@@ -4986,8 +5286,7 @@ class MasterLoadBench {
   void CollectorLoop() {
     const std::vector<string> substrings =
         strings::Split(FLAGS_metric_substrings, ",", strings::SkipEmpty());
-    const auto url =
-        Format("http://127.0.0.1:$0/prometheus-metrics", FLAGS_master_web_port);
+
     while (running_.load(std::memory_order_acquire)) {
       std::map<string, double> values;
       for (const auto& [method, stats] : method_stats_) {
@@ -5015,7 +5314,21 @@ class MasterLoadBench {
         values[prefix + "leaders"] += ts->NumLeaders();
       }
 
-      const auto pid = master_process_ ? master_process_->pid() : 0;
+      if (FLAGS_num_real_masters > 1) {
+        WARN_NOT_OK(RefreshLeader(), "Master leader");
+        values["master_leader_index"] = leader_idx_.load();
+      }
+      const int leader = leader_idx_.load();
+      const auto url =
+          Format("http://127.0.0.1:$0/prometheus-metrics", RealMasterWebPort(leader));
+      pid_t pid = 0;
+      {
+        std::lock_guard l(masters_mutex_);
+        if (leader < static_cast<int>(masters_.size()) && masters_[leader].process &&
+            !masters_[leader].killed) {
+          pid = masters_[leader].process->pid();
+        }
+      }
       if (pid > 0) {
         auto cpu = ProcessCpuSeconds(pid);
         if (cpu.ok()) {
@@ -5193,12 +5506,14 @@ class MasterLoadBench {
     if (relay_) {
       relay_->Stop();
     }
-    if (master_process_) {
-      WARN_NOT_OK(master_process_->Kill(SIGTERM), "Failed to SIGTERM master");
-      int exit_code = 0;
-      WARN_NOT_OK(master_process_->Wait(&exit_code), "Failed to wait for master");
-      master_process_.reset();
-      WARN_NOT_OK(Env::Default()->DeleteFile(PidFilePath("master")),
+    for (auto& m : masters_) {
+      if (m.process && !m.killed) {
+        WARN_NOT_OK(m.process->Kill(SIGTERM), "Failed to SIGTERM master");
+        int exit_code = 0;
+        WARN_NOT_OK(m.process->Wait(&exit_code), "Failed to wait for master");
+      }
+      m.process.reset();
+      WARN_NOT_OK(Env::Default()->DeleteFile(PidFilePath(m.pid_name)),
                   "Failed to delete master pid file");
     }
   }
@@ -5209,11 +5524,12 @@ class MasterLoadBench {
   scoped_refptr<MetricEntity> metric_entity_ =
       METRIC_ENTITY_server.Instantiate(&metric_registry_, "master_load_bench");
 
-  std::unique_ptr<Subprocess> master_process_;
+  std::mutex masters_mutex_;
+  std::vector<RealMaster> masters_;  // sized once at start; process/killed under masters_mutex_
+  std::atomic<int> leader_idx_{0};
   std::unique_ptr<Subprocess> tserver_process_;
   std::unique_ptr<MirrorState> mirror_state_;
   std::unique_ptr<TcpRelay> relay_;
-  rpc::ProxyPtr generic_proxy_;
   std::unique_ptr<rpc::Messenger> messenger_;
   std::vector<SimulatedMaster> simulated_masters_;
   std::unique_ptr<rpc::Messenger> master_messenger_;
@@ -5222,7 +5538,6 @@ class MasterLoadBench {
   scoped_refptr<rpc::ServicePool> master_cluster_service_pool_;
   scoped_refptr<rpc::ServicePool> master_encryption_service_pool_;
   std::unique_ptr<rpc::ProxyCache> proxy_cache_;
-  std::unique_ptr<master::MasterClusterProxy> cluster_proxy_;
   std::unique_ptr<tserver::TabletServerServiceProxy> read_proxy_;
   rpc::ThreadPoolPtr service_thread_pool_;
   scoped_refptr<rpc::ServicePool> service_pool_;
