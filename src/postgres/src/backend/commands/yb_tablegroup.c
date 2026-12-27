@@ -628,6 +628,27 @@ get_restore_tablegroup_name(Oid oidSuffix)
 }
 
 /*
+ * In yb_binary_restore, a colocated table or index whose preserved tablegroup
+ * does not exist yet creates it.  The tablegroup has no TOC entry of its own,
+ * so parallel restore workers can reach that point together for the first
+ * relations of one tablegroup: each finds it missing and creates it, and all
+ * but one fail with a serialization error.  Take the creation lock that
+ * YbLockImplicitTablegroup takes for the default tablespace, so the others
+ * wait for the creator to commit.  Returns true if the lock was taken; the
+ * caller must then look the tablegroup up again.
+ */
+static bool
+YbLockPreservedTablegroupCreation(void)
+{
+	if (!YBCUsingObjectLocksGloballyForCurrentTxn())
+		return false;
+	LockDatabaseObject(TableSpaceRelationId, MyDatabaseTableSpace, 0,
+					   AccessExclusiveLock);
+	YbInvalidateCatalogSnapshot();
+	return true;
+}
+
+/*
  * Map binary_upgrade_next_tablegroup_oid to a name/OID for CREATE TABLE
  * or CREATE INDEX.  Runs for upgrade (IsBinaryUpgrade) and backup restore
  * (yb_binary_restore).
@@ -654,6 +675,8 @@ YbResolveNextTablegroup(char **tablegroup_name)
 	 * colocation_<tablespace_oid>.  Look up by OID before the restore name.
 	 */
 	preserved_tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
+	if (preserved_tablegroup_name == NULL && YbLockPreservedTablegroupCreation())
+		preserved_tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
 	if (preserved_tablegroup_name != NULL)
 	{
 		*tablegroup_name = preserved_tablegroup_name;

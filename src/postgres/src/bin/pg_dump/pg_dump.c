@@ -471,6 +471,7 @@ static void getYbTablePropertiesAndReloptions(Archive *fout,
 static void freeYbcTablePropertiesIfRequired(YbcTableProperties yb_properties);
 static void isDatabaseColocated(Archive *fout);
 static char *extractYbPresplitFromReloptions(const char *reloptions);
+static void ybDumpRestoreOptions(Archive *fout);
 static char *removeYbPresplitFromReloptions(const char *reloptions);
 static bool ybDumpPresplitInCreate(Archive *fout);
 static const char *ybFindIndexdefClause(const char *indexdef,
@@ -1070,19 +1071,6 @@ main(int argc, char **argv)
 		pg_fatal("option %s can only be used with %s or %s",
 				 "--restrict-key", "--format=plain", "--format=tar");
 
-	/*
-	 * YB: --include-yb-metadata guards its statements with psql meta-commands
-	 * (\if, \else, \endif, \set, \gset, \echo).  Several are stored in a TOC
-	 * entry rather than written to the script, so a non-plain archive carries
-	 * them as text that pg_restore replays inside the restricted-mode region it
-	 * brackets the script with, where psql rejects them.  The brackets below
-	 * cannot help there, because pg_restore mints its own restrict key.
-	 *
-	 * This also covers --dump-role-checks, which the check above already
-	 * requires --include-yb-metadata for.
-	 */
-	if (dopt.include_yb_metadata && !plainText)
-		pg_fatal("option --include-yb-metadata can only be used with --format=plain");
 
 	/*
 	 * Custom and directory formats are compressed by default with gzip when
@@ -1412,6 +1400,10 @@ main(int argc, char **argv)
 		dumpDatabase(fout);
 	else if (dopt.include_yb_metadata)
 		dopt.db_oid = getDatabaseOid(fout);
+
+	/* YB: after dumpDatabase, which finds the source database owner */
+	if (dopt.include_yb_metadata)
+		ybDumpRestoreOptions(fout);
 
 	/* Now the rearrangeable objects. */
 	for (i = 0; i < numObjs; i++)
@@ -4101,8 +4093,7 @@ dumpDatabaseConfig(Archive *AH, PQExpBuffer outbuf,
 	for (int i = 0; i < PQntuples(res); i++)
 		makeAlterConfigCommand(conn, PQgetvalue(res, i, 0),
 							   "DATABASE", dbname, NULL, NULL,
-							   yb_dopt->yb_dump_role_checks,
-							   yb_dopt->restrict_key, outbuf);
+							   yb_dopt->yb_dump_role_checks, NULL, outbuf);
 
 	PQclear(res);
 
@@ -4114,26 +4105,14 @@ dumpDatabaseConfig(Archive *AH, PQExpBuffer outbuf,
 
 	res = ExecuteSqlQuery(AH, buf->data, PGRES_TUPLES_OK);
 
-	if (yb_dopt->include_yb_metadata && PQntuples(res) > 0)
-	{
-		ybAppendUnrestrict(outbuf, yb_dopt->restrict_key);
-		appendPQExpBufferStr(outbuf, "\\if :use_roles\n");
-		ybAppendRestrict(outbuf, yb_dopt->restrict_key);
-	}
-
+	/* YB: role-and-database settings are restored only with roles. */
 	for (int i = 0; i < PQntuples(res); i++)
 		makeAlterConfigCommand(conn, PQgetvalue(res, i, 1),
 							   "ROLE", PQgetvalue(res, i, 0),
 							   "DATABASE", dbname,
 							   yb_dopt->yb_dump_role_checks,
-							   yb_dopt->restrict_key, outbuf);
-
-	if (yb_dopt->include_yb_metadata && PQntuples(res) > 0)
-	{
-		ybAppendUnrestrict(outbuf, yb_dopt->restrict_key);
-		appendPQExpBufferStr(outbuf, "\\endif\n");
-		ybAppendRestrict(outbuf, yb_dopt->restrict_key);
-	}
+							   yb_dopt->include_yb_metadata ? YB_USE_ROLES_COND : NULL,
+							   outbuf);
 
 	PQclear(res);
 
@@ -4806,9 +4785,6 @@ dumpPolicy(Archive *fout, const PolicyInfo *polinfo)
 		PQExpBuffer yb_source_sql = query;
 
 		query = createPQExpBuffer();
-		ybAppendUnrestrict(query, dopt->restrict_key);
-		appendPQExpBufferStr(query, "\\if :use_roles\n");
-		ybAppendRestrict(query, dopt->restrict_key);
 
 		if (dopt->yb_dump_role_checks)
 		{
@@ -4816,14 +4792,12 @@ dumpPolicy(Archive *fout, const PolicyInfo *polinfo)
 								polinfo->polroles,	/* role1 */
 								NULL,	/* role2 */
 								NULL,	/* role3 */
-								query, dopt->restrict_key);
+								query, YB_USE_ROLES_COND);
 		}
 		else
-			appendPQExpBufferStr(query, yb_source_sql->data);
+			ybAppendGuardedSql(query, YB_USE_ROLES_COND, NULL, NULL,
+							   yb_source_sql->data);
 
-		ybAppendUnrestrict(query, dopt->restrict_key);
-		appendPQExpBufferStr(query, "\\endif\n");
-		ybAppendRestrict(query, dopt->restrict_key);
 		destroyPQExpBuffer(yb_source_sql);
 	}
 
@@ -17256,7 +17230,7 @@ dumpDefaultACL(Archive *fout, const DefaultACLInfo *daclinfo)
 								 daclinfo->defaclrole,
 								 fout->remoteVersion,
 								 dopt->yb_dump_role_checks,
-								 dopt->restrict_key,
+								 dopt->include_yb_metadata ? YB_USE_ROLES_COND : NULL,
 								 q))
 		pg_fatal("could not parse default ACL list (%s)",
 				 daclinfo->dacl.acl);
@@ -17312,6 +17286,14 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	const char *initprivs = dacl->initprivs;
 	const char *baseacls;
 	PQExpBuffer sql;
+
+	/*
+	 * YB: each GRANT/REVOKE item runs only when the restore asks for roles.
+	 * The binary_upgrade_set_record_init_privs calls stay unguarded: with
+	 * roles off they enclose no statement and have no effect.
+	 */
+	const char *yb_guard_cond = (dopt->include_yb_metadata ?
+								 YB_USE_ROLES_COND : NULL);
 
 	/* Do nothing if ACL dump is not enabled */
 	if (dopt->aclsSkip)
@@ -17377,7 +17359,7 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 		if (!buildACLCommands(GetConnection(fout), name, subname, nspname, type,
 							  initprivs, acldefault, owner,
 							  "", fout->remoteVersion, dopt->yb_dump_role_checks,
-							  dopt->restrict_key, sql))
+							  yb_guard_cond, sql))
 			pg_fatal("could not parse initial ACL list (%s) or default (%s) for object \"%s\" (%s)",
 					 initprivs, acldefault, name, type);
 		appendPQExpBufferStr(sql, "SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);\n");
@@ -17403,7 +17385,7 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	if (!buildACLCommands(GetConnection(fout), name, subname, nspname, type,
 						  acls, baseacls, owner,
 						  "", fout->remoteVersion, dopt->yb_dump_role_checks,
-						  dopt->restrict_key, sql))
+						  yb_guard_cond, sql))
 		pg_fatal("could not parse ACL list (%s) or default (%s) for object \"%s\" (%s)",
 				 acls, baseacls, name, type);
 
@@ -17412,7 +17394,6 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 		PQExpBuffer tagbuf = createPQExpBuffer();
 		DumpId		aclDeps[2];
 		int			nDeps = 0;
-		PQExpBuffer yb_use_roles_sql;
 
 		if (tag)
 			appendPQExpBufferStr(tagbuf, tag);
@@ -17420,19 +17401,6 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 			appendPQExpBuffer(tagbuf, "COLUMN %s.%s", name, subname);
 		else
 			appendPQExpBuffer(tagbuf, "%s %s", type, name);
-
-		if (dopt->include_yb_metadata)
-		{
-			yb_use_roles_sql = createPQExpBuffer();
-			ybAppendUnrestrict(yb_use_roles_sql, dopt->restrict_key);
-			appendPQExpBufferStr(yb_use_roles_sql, "\\if :use_roles\n");
-			ybAppendRestrict(yb_use_roles_sql, dopt->restrict_key);
-			ybAppendBracketedBlock(yb_use_roles_sql, sql->data,
-								   dopt->restrict_key);
-			ybAppendUnrestrict(yb_use_roles_sql, dopt->restrict_key);
-			appendPQExpBufferStr(yb_use_roles_sql, "\\endif\n");
-			ybAppendRestrict(yb_use_roles_sql, dopt->restrict_key);
-		}
 
 		aclDeps[nDeps++] = objDumpId;
 		if (altDumpId != InvalidDumpId)
@@ -17446,14 +17414,9 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 								  .owner = owner,
 								  .description = "ACL",
 								  .section = SECTION_NONE,
-								  .createStmt = (dopt->include_yb_metadata ?
-												 yb_use_roles_sql->data :
-												 sql->data),
+								  .createStmt = sql->data,
 								  .deps = aclDeps,
 								  .nDeps = nDeps));
-		if (dopt->include_yb_metadata)
-			destroyPQExpBuffer(yb_use_roles_sql);
-
 		destroyPQExpBuffer(tagbuf);
 	}
 
@@ -19508,6 +19471,22 @@ dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo)
 
 	tag = psprintf("%s %s", tbinfo->dobj.name, tbinfo->attnames[adnum - 1]);
 
+	/*
+	 * YB: make the default depend on the SEQUENCE OWNED BY entry of each owned
+	 * sequence it uses.  Both statements lock the table, so a parallel restore
+	 * would only make one worker wait for the other.  An owned sequence is
+	 * always dumped before the defaults that use it.
+	 */
+	for (int i = 0, n = adinfo->dobj.nDeps; i < n; i++)
+	{
+		DumpableObject *dep = findObjectByDumpId(adinfo->dobj.dependencies[i]);
+
+		if (dep && dep->objType == DO_TABLE &&
+			((TableInfo *) dep)->yb_owned_by_dump_id != 0)
+			addObjectDependency((DumpableObject *) &adinfo->dobj,
+								((TableInfo *) dep)->yb_owned_by_dump_id);
+	}
+
 	if (adinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
 		ArchiveEntry(fout, adinfo->dobj.catId, adinfo->dobj.dumpId,
 					 ARCHIVE_OPTS(.tag = tag,
@@ -20961,7 +20940,12 @@ dumpSequence(Archive *fout, const TableInfo *tbinfo)
 							  fmtId(owning_tab->attnames[tbinfo->owning_col - 1]));
 
 			if (tbinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
-				ArchiveEntry(fout, nilCatalogId, createDumpId(),
+			{
+				/* YB: keep the ID for dumpAttrDef() */
+				DumpId		owned_by_dump_id = createDumpId();
+
+				((TableInfo *) tbinfo)->yb_owned_by_dump_id = owned_by_dump_id;
+				ArchiveEntry(fout, nilCatalogId, owned_by_dump_id,
 							 ARCHIVE_OPTS(.tag = tbinfo->dobj.name,
 										  .namespace = tbinfo->dobj.namespace->dobj.name,
 										  .owner = tbinfo->rolname,
@@ -20970,6 +20954,7 @@ dumpSequence(Archive *fout, const TableInfo *tbinfo)
 										  .createStmt = query->data,
 										  .deps = &(tbinfo->dobj.dumpId),
 										  .nDeps = 1));
+			}
 		}
 	}
 
@@ -22913,6 +22898,7 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 	int			nconfigitems;
 	int			nconditionitems;
 	int			nfound;
+	DumpId	   *deps;
 	Oid			tbloid;
 	TableInfo  *tblinfo;
 
@@ -22948,6 +22934,10 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 		 */
 		nfound = 0;
 		resetPQExpBuffer(conditions);
+
+		/* The entry needs the extension and all its configuration relations. */
+		deps = pg_malloc_array(DumpId, nconfigitems + 1);
+		deps[0] = extinfo->dobj.dumpId;
 		for (int j = 0; j < nconfigitems; ++j)
 		{
 			tbloid = atooid(extconfigarray[j]);
@@ -22962,6 +22952,7 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 			appendStringLiteralAH(update_query, fmtQualifiedDumpable(tblinfo), fout);
 			appendPQExpBuffer(update_query, "::regclass::oid");
 			appendStringLiteralAH(conditions, extconditionarray[j], fout);
+			deps[nfound] = tblinfo->dobj.dumpId;
 		}
 		appendPQExpBuffer(update_query, "]::oid[]");
 		if (nfound < nconfigitems)
@@ -22971,10 +22962,15 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 		appendStringLiteralAH(update_query, fmtId(extinfo->dobj.name), fout);
 		appendPQExpBuffer(update_query, ";\n");
 
-		/* Add a TOC entry to UPDATE pg_extension catalog. */
+		/*
+		 * Add a TOC entry to UPDATE pg_extension catalog.  It must not share
+		 * the dump ID of the CREATE EXTENSION entry: pg_restore finds entries
+		 * by dump ID, and would make the extension's dependents wait for this
+		 * one.
+		 */
 		ArchiveEntry(fout,
 					 extinfo->dobj.catId,	/* catalog ID */
-					 extinfo->dobj.dumpId,	/* dump ID */
+					 createDumpId(),	/* dump ID */
 					 ARCHIVE_OPTS(.tag = extinfo->dobj.name,	/* Name */
 								  .namespace = NULL,	/* Namespace */
 								  .tablespace = NULL,	/* Tablespace */
@@ -22984,11 +22980,12 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 								  .createStmt = update_query->data, /* Create */
 								  .dropStmt = "",	/* Del */
 								  .copyStmt = NULL, /* Copy */
-								  .deps = NULL, /* Deps */
-								  .nDeps = 0,	/* # Deps */
+								  .deps = deps, /* Deps */
+								  .nDeps = nfound + 1,	/* # Deps */
 								  .dumpFn = NULL,	/* Dumper */
 								  .dumpArg = NULL));	/* Dumper Arg */
 
+		free(deps);
 		resetPQExpBuffer(update_query);
 		if (extconfigarray)
 			free(extconfigarray);
@@ -22998,4 +22995,42 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 
 	destroyPQExpBuffer(update_query);
 	destroyPQExpBuffer(conditions);
+}
+
+static void
+ybAppendHex(PQExpBuffer buf, const char *str)
+{
+	for (const unsigned char *p = (const unsigned char *) str; *p; p++)
+		appendPQExpBuffer(buf, "%02x", *p);
+}
+
+/*
+ * YB: record the options that the archiver applies while printing entries,
+ * for pg_restore of a custom/directory/tar archive (see
+ * ybApplyRestoreOptions).  Role names are hex-encoded so that the comment
+ * lines stay single lines.
+ */
+static void
+ybDumpRestoreOptions(Archive *fout)
+{
+	DumpOptions *dopt = fout->dopt;
+	PQExpBuffer defn = createPQExpBuffer();
+
+	appendPQExpBufferStr(defn, "-- include_yb_metadata\n");
+	if (dopt->yb_dump_role_checks)
+		appendPQExpBufferStr(defn, "-- dump_role_checks\n");
+	if (dopt->yb_rename_owner && dopt->yb_source_db_owner)
+	{
+		appendPQExpBufferStr(defn, "-- rename_owner ");
+		ybAppendHex(defn, dopt->yb_rename_owner);
+		appendPQExpBufferChar(defn, ' ');
+		ybAppendHex(defn, dopt->yb_source_db_owner);
+		appendPQExpBufferChar(defn, '\n');
+	}
+	ArchiveEntry(fout, nilCatalogId, createDumpId(),
+				 ARCHIVE_OPTS(.tag = YB_RESTORE_OPTIONS_DESC,
+							  .description = YB_RESTORE_OPTIONS_DESC,
+							  .section = SECTION_PRE_DATA,
+							  .createStmt = defn->data));
+	destroyPQExpBuffer(defn);
 }

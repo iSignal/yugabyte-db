@@ -903,8 +903,16 @@ DefineIndex(ParseState *pstate,
 		/*
 		 * Now that we know the true value of "concurrent", take the right
 		 * lock.
+		 *
+		 * A nonconcurrent build takes ShareRowExclusiveLock instead of PG's
+		 * ShareLock.  ShareLock does not conflict with itself, so two
+		 * nonconcurrent builds on one table would run at the same time, and
+		 * one of them fails with a serialization error on the catalog rows
+		 * that both write.  ShareRowExclusiveLock conflicts with every mode
+		 * that ShareLock conflicts with, and with itself, so the second build
+		 * waits for the first one to commit.
 		 */
-		lockmode = concurrent ? ShareUpdateExclusiveLock : ShareLock;
+		lockmode = concurrent ? ShareUpdateExclusiveLock : ShareRowExclusiveLock;
 		LockRelationOid(tableId, lockmode);
 
 		/*

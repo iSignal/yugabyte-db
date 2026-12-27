@@ -185,6 +185,7 @@ YbPgssFillInConstantLengths
 YbPgssQueryNeedingNormalization
 YbPlanInfo
 YbPlanStatePtr
+YbPreDataOrder
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache

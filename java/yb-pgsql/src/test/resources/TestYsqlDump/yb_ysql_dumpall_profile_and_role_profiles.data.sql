@@ -251,19 +251,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -279,45 +273,45 @@ END $$;
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 -- YB: re-enable auto analyze after all catalog changes
@@ -370,19 +364,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -398,45 +386,45 @@ END $$;
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 -- YB: re-enable auto analyze after all catalog changes
@@ -487,19 +475,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -510,13 +492,13 @@ SET row_security = off;
 CREATE DATABASE system_platform WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LC_COLLATE = 'C' LC_CTYPE = 'en_US.UTF-8' colocation = false;
 
 
-\unrestrict test
-\if :use_roles
-\restrict test
-    ALTER DATABASE system_platform OWNER TO postgres;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER DATABASE system_platform OWNER TO postgres;$yb$;
+  END IF;
+END
+$do$;
 
 \unrestrict test
 \connect system_platform
@@ -543,6 +525,16 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
+
 
 -- YB: preserve restored reltuples during index creation
 DO $$
@@ -562,45 +554,45 @@ COMMENT ON DATABASE system_platform IS 'system database for YugaByte platform';
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
@@ -643,19 +635,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -666,13 +652,13 @@ SET row_security = off;
 CREATE DATABASE yugabyte WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LC_COLLATE = 'C' LC_CTYPE = 'en_US.UTF-8' colocation = false;
 
 
-\unrestrict test
-\if :use_roles
-\restrict test
-    ALTER DATABASE yugabyte OWNER TO postgres;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$ALTER DATABASE yugabyte OWNER TO postgres;$yb$;
+  END IF;
+END
+$do$;
 
 \unrestrict test
 \connect yugabyte
@@ -699,6 +685,16 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
+
 
 -- YB: preserve restored reltuples during index creation
 DO $$
@@ -718,59 +714,65 @@ COMMENT ON DATABASE yugabyte IS 'default administrative connection database';
 -- Name: SCHEMA public; Type: ACL; Schema: -; Owner: pg_database_owner
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
-REVOKE USAGE ON SCHEMA public FROM PUBLIC;
-GRANT ALL ON SCHEMA public TO PUBLIC;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE USAGE ON SCHEMA public FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT ALL ON SCHEMA public TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 
 
 --
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --

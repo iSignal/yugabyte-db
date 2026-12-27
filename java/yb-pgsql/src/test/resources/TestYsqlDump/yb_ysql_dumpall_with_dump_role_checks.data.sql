@@ -169,16 +169,15 @@ ALTER ROLE yugabyte WITH SUPERUSER INHERIT CREATEROLE CREATEDB LOGIN REPLICATION
 -- User Config "regress_priv_user7"
 --
 
-\unrestrict test
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user7') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER ROLE regress_priv_user7 SET log_min_messages TO 'LOG';
-\unrestrict test
-\else
-\echo 'Skipping alter role due to missing role:' 'regress_priv_user7'
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user7') THEN
+    EXECUTE $yb$ALTER ROLE regress_priv_user7 SET log_min_messages TO 'LOG';$yb$;
+  ELSE
+    RAISE WARNING '%', $yb$Skipping alter role due to missing role: regress_priv_user7$yb$;
+  END IF;
+END
+$do$;
 
 
 
@@ -186,38 +185,35 @@ ALTER ROLE regress_priv_user7 SET log_min_messages TO 'LOG';
 -- Role memberships
 --
 
-\unrestrict test
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user8') AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'postgres') AS role_exists \gset
-\if :role_exists
-\restrict test
-GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION, INHERIT TRUE GRANTED BY postgres;
-\unrestrict test
-\else
-\echo 'Skipping grant privilege due to missing role:' 'regress_priv_user8' 'OR' 'postgres'
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user8') AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
+    EXECUTE $yb$GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION, INHERIT TRUE GRANTED BY postgres;$yb$;
+  ELSE
+    RAISE WARNING '%', $yb$Skipping grant privilege due to missing role: regress_priv_user8 OR postgres$yb$;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'yb_global_views_user') AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'postgres') AS role_exists \gset
-\if :role_exists
-\restrict test
-GRANT pg_read_all_stats TO yb_global_views_user WITH INHERIT TRUE GRANTED BY postgres;
-\unrestrict test
-\else
-\echo 'Skipping grant privilege due to missing role:' 'yb_global_views_user' 'OR' 'postgres'
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yb_global_views_user') AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
+    EXECUTE $yb$GRANT pg_read_all_stats TO yb_global_views_user WITH INHERIT TRUE GRANTED BY postgres;$yb$;
+  ELSE
+    RAISE WARNING '%', $yb$Skipping grant privilege due to missing role: yb_global_views_user OR postgres$yb$;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user7') AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'postgres') AS role_exists \gset
-\if :role_exists
-\restrict test
-GRANT pg_write_all_data TO regress_priv_user7 WITH INHERIT TRUE GRANTED BY postgres;
-\unrestrict test
-\else
-\echo 'Skipping grant privilege due to missing role:' 'regress_priv_user7' 'OR' 'postgres'
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user7') AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
+    EXECUTE $yb$GRANT pg_write_all_data TO regress_priv_user7 WITH INHERIT TRUE GRANTED BY postgres;$yb$;
+  ELSE
+    RAISE WARNING '%', $yb$Skipping grant privilege due to missing role: regress_priv_user7 OR postgres$yb$;
+  END IF;
+END
+$do$;
 
 
 
@@ -233,21 +229,20 @@ CREATE PROFILE profile_3_failed LIMIT FAILED_LOGIN_ATTEMPTS 3;
 -- YB Role-Profile Mappings
 --
 
-\unrestrict test
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user7') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER ROLE regress_priv_user7 PROFILE profile_3_failed;
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user7') THEN
+    EXECUTE $yb$ALTER ROLE regress_priv_user7 PROFILE profile_3_failed;
 UPDATE pg_catalog.pg_yb_role_profile
 SET rolprfstatus = 'l',
     rolprffailedloginattempts = 4
 WHERE rolprfrole = (SELECT oid FROM pg_authid WHERE rolname = 'regress_priv_user7')
-  AND rolprfprofile = (SELECT oid FROM pg_yb_profile WHERE prfname = 'profile_3_failed');
-\unrestrict test
-\else
-\echo 'Skipping alter role due to missing role:' 'regress_priv_user7'
-\endif
-\restrict test
+  AND rolprfprofile = (SELECT oid FROM pg_yb_profile WHERE prfname = 'profile_3_failed');$yb$;
+  ELSE
+    RAISE WARNING '%', $yb$Skipping alter role due to missing role: regress_priv_user7$yb$;
+  END IF;
+END
+$do$;
 
 
 --
@@ -348,19 +343,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -376,45 +365,45 @@ END $$;
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 -- YB: re-enable auto analyze after all catalog changes
@@ -467,19 +456,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -495,45 +478,45 @@ END $$;
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 -- YB: re-enable auto analyze after all catalog changes
@@ -584,19 +567,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -607,18 +584,17 @@ SET row_security = off;
 CREATE DATABASE system_platform WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LC_COLLATE = 'C' LC_CTYPE = 'en_US.UTF-8' colocation = false;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'postgres') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER DATABASE system_platform OWNER TO postgres;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'postgres'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
+      EXECUTE $yb$ALTER DATABASE system_platform OWNER TO postgres;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: postgres$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
 \unrestrict test
 \connect system_platform
@@ -645,6 +621,16 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
+
 
 -- YB: preserve restored reltuples during index creation
 DO $$
@@ -664,45 +650,45 @@ COMMENT ON DATABASE system_platform IS 'system database for YugaByte platform';
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
@@ -745,19 +731,13 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
--- Set variable use_tablespaces (if not already set)
-\unrestrict test
-\if :{?use_tablespaces}
-\else
-\set use_tablespaces true
-\endif
-\restrict test
-
--- Set variable use_roles (if not already set)
+-- Copy psql variables use_roles and use_tablespaces, if set
 \unrestrict test
 \if :{?use_roles}
-\else
-\set use_roles true
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
 \endif
 \restrict test
 
@@ -768,18 +748,17 @@ SET row_security = off;
 CREATE DATABASE yugabyte WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LC_COLLATE = 'C' LC_CTYPE = 'en_US.UTF-8' colocation = false;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'postgres') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER DATABASE yugabyte OWNER TO postgres;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'postgres'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN
+      EXECUTE $yb$ALTER DATABASE yugabyte OWNER TO postgres;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: postgres$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
 \unrestrict test
 \connect yugabyte
@@ -805,6 +784,16 @@ SET check_function_bodies = false;
 SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
+
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
 
 
 -- YB: preserve restored reltuples during index creation
@@ -825,19 +814,18 @@ COMMENT ON DATABASE yugabyte IS 'default administrative connection database';
 -- Name: yugabyte; Type: DATABASE PROPERTIES; Schema: -; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user8') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER ROLE regress_priv_user8 IN DATABASE yugabyte SET log_min_messages TO 'LOG';
-\unrestrict test
-\else
-\echo 'Skipping alter role due to missing role:' 'regress_priv_user8'
-\endif
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_priv_user8') THEN
+      EXECUTE $yb$ALTER ROLE regress_priv_user8 IN DATABASE yugabyte SET log_min_messages TO 'LOG';$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping alter role due to missing role: regress_priv_user8$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
-\endif
-\restrict test
 
 
 \unrestrict test
@@ -865,6 +853,16 @@ SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
 
+-- Copy psql variables use_roles and use_tablespaces, if set
+\unrestrict test
+\if :{?use_roles}
+SET yb_restore.use_roles = :'use_roles';
+\endif
+\if :{?use_tablespaces}
+SET yb_restore.use_tablespaces = :'use_tablespaces';
+\endif
+\restrict test
+
 
 -- YB: preserve restored reltuples during index creation
 DO $$
@@ -873,13 +871,13 @@ BEGIN
     EXECUTE 'SET yb_enable_update_reltuples_after_create_index TO false';
   END IF;
 END $$;
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = tsp1;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = tsp1;$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: grp_with_spc; Type: TABLEGROUP; Schema: -; Owner: yugabyte_test; Tablespace: tsp1
@@ -891,26 +889,25 @@ SELECT pg_catalog.binary_upgrade_set_next_tablegroup_oid('16393'::pg_catalog.oid
 CREATE TABLEGROUP grp_with_spc;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER TABLEGROUP grp_with_spc OWNER TO yugabyte_test;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'yugabyte_test'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') THEN
+      EXECUTE $yb$ALTER TABLEGROUP grp_with_spc OWNER TO yugabyte_test;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: yugabyte_test$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = '';
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = '';$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: grp_without_spc; Type: TABLEGROUP; Schema: -; Owner: yugabyte_test
@@ -922,26 +919,25 @@ SELECT pg_catalog.binary_upgrade_set_next_tablegroup_oid('16392'::pg_catalog.oid
 CREATE TABLEGROUP grp_without_spc;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER TABLEGROUP grp_without_spc OWNER TO yugabyte_test;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'yugabyte_test'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') THEN
+      EXECUTE $yb$ALTER TABLEGROUP grp_without_spc OWNER TO yugabyte_test;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: yugabyte_test$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = tsp1;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = tsp1;$yb$;
+  END IF;
+END
+$do$;
 
 SET default_table_access_method = heap;
 
@@ -969,26 +965,25 @@ WITH (yb_presplit='')
 SPLIT INTO 3 TABLETS;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER TABLE public.table1 OWNER TO yugabyte_test;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'yugabyte_test'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') THEN
+      EXECUTE $yb$ALTER TABLE public.table1 OWNER TO yugabyte_test;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: yugabyte_test$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = tsp2;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = tsp2;$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: table2; Type: TABLE; Schema: public; Owner: yugabyte_test; Tablespace: tsp2
@@ -1014,26 +1009,25 @@ WITH (yb_presplit='')
 SPLIT INTO 3 TABLETS;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER TABLE public.table2 OWNER TO yugabyte_test;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'yugabyte_test'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') THEN
+      EXECUTE $yb$ALTER TABLE public.table2 OWNER TO yugabyte_test;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: yugabyte_test$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = '';
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = '';$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: tbl_with_grp_with_spc; Type: TABLE; Schema: public; Owner: yugabyte_test
@@ -1059,18 +1053,17 @@ WITH (autovacuum_enabled='true', colocation_id='20001', yb_presplit='')
 TABLEGROUP grp_with_spc;
 
 
-\unrestrict test
-\if :use_roles
-SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') AS role_exists \gset
-\if :role_exists
-\restrict test
-ALTER TABLE public.tbl_with_grp_with_spc OWNER TO yugabyte_test;
-\unrestrict test
-\else
-\echo 'Skipping owner privilege due to missing role:' 'yugabyte_test'
-\endif
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yugabyte_test') THEN
+      EXECUTE $yb$ALTER TABLE public.tbl_with_grp_with_spc OWNER TO yugabyte_test;$yb$;
+    ELSE
+      RAISE WARNING '%', $yb$Skipping owner privilege due to missing role: yugabyte_test$yb$;
+    END IF;
+  END IF;
+END
+$do$;
 
 --
 -- Data for Name: table1; Type: TABLE DATA; Schema: public; Owner: yugabyte_test
@@ -1141,13 +1134,13 @@ SELECT * FROM pg_catalog.pg_restore_relation_stats(
 );
 
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = tsp2;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = tsp2;$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: idx1; Type: INDEX; Schema: public; Owner: yugabyte_test; Tablespace: tsp2
@@ -1161,13 +1154,13 @@ SELECT pg_catalog.binary_upgrade_set_next_index_relfilenode('16387'::pg_catalog.
 CREATE INDEX NONCONCURRENTLY idx1 ON public.table1 USING lsm (id HASH) WITH (yb_presplit='') SPLIT INTO 3 TABLETS;
 
 
-\unrestrict test
-\if :use_tablespaces
-\restrict test
-    SET default_tablespace = tsp1;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_tablespaces', true), 'true')::boolean THEN
+    EXECUTE $yb$SET default_tablespace = tsp1;$yb$;
+  END IF;
+END
+$do$;
 
 --
 -- Name: idx2; Type: INDEX; Schema: public; Owner: yugabyte_test; Tablespace: tsp1
@@ -1185,59 +1178,65 @@ CREATE INDEX NONCONCURRENTLY idx2 ON public.table2 USING lsm (name HASH) WITH (y
 -- Name: SCHEMA public; Type: ACL; Schema: -; Owner: pg_database_owner
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
-REVOKE USAGE ON SCHEMA public FROM PUBLIC;
-GRANT ALL ON SCHEMA public TO PUBLIC;
-\unrestrict test
-\endif
-\restrict test
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE USAGE ON SCHEMA public FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT ALL ON SCHEMA public TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 
 
 --
 -- Name: FUNCTION pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean); Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint, minmax_only boolean) FROM PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
 -- Name: TABLE pg_stat_statements_info; Type: ACL; Schema: pg_catalog; Owner: postgres
 --
 
-\unrestrict test
-\if :use_roles
-\restrict test
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(true);
-GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;
+DO $do$
+BEGIN
+  IF coalesce(current_setting('yb_restore.use_roles', true), 'true')::boolean THEN
+    EXECUTE $yb$GRANT SELECT ON TABLE pg_catalog.pg_stat_statements_info TO PUBLIC;$yb$;
+  END IF;
+END
+$do$;
 SELECT pg_catalog.binary_upgrade_set_record_init_privs(false);
-\unrestrict test
-\endif
-\restrict test
 
 
 --
